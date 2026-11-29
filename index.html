@@ -48552,6 +48552,1282 @@ window.v214Status = () => ({
   lastSlate: V214.lastSlate,
   records: v214AllRecords()
 });
+/* ===== v215: Record Integrity, Frozen POTD, Props Pause & Lock-Check Hardening (t447u)
+   1. Freeze Play of the Day (POTD) to plays actually listed before tip, graded at the 30-min lock price (lpr):
+      - Fixes v207's array .filter() dropping rows.__d (which broke v153Shown and forced retroactive re-judging).
+      - Fixes v163DedupRows collapsing distinct games formatted as "Home ML".
+      - Overrides v142AdminIndex('potd') and v147ModelRows('potd') to read v153Shown directly (never simulation).
+      - Corrects Nov 22 (full 8 pre-tip shown plays) and Nov 25-27 (explicit empty POTD markers; wipes fake Nov 27 adds).
+      - Writes explicit POTD history entries going forward on every active day (even when 0 plays qualify) and excludes
+        coord, model, and paused props from POTD claims.
+   2. Enforce v214/v212 exclusions in Results & refresh stale 0/300 tracker:
+      - Excludes ms='coord' and ms='model' (including sibling-key untagged duplicates) from Picks & POTD Results,
+        V145.stat, MLOG.sums, days2, rows, and learners.
+      - Fixes uniUpsert UNI_THROTTLE bypass & V165.sh fallback so coord/model tags are never missed on boot/updates.
+      - Boosts mlogRank for tagged rows so Firestore merges never drop ms='coord'/'model'.
+      - Refreshes V214.crec & V212.mrec & LEARN.* immediately after log load and repair.
+      - Fixes V213.got chicken-and-egg sync bug so v213 paper records publish to paperlog.
+   3. Enforce Props Pause & guarantee propshadow writes:
+      - Wraps uniPropModel, uniUpsert, mlogCompact, v153BoardPick, v160Counted so props >= V207_PAUSE_AT
+        can never be logged or counted as Picks (always demoted to Watch/shadow).
+      - Augments v207PsLock to also capture paused would-be Pick props from UNI at T-30 and flush propshadow.
+      - Migrates Nov 25 (post-pause) / Nov 27 / Nov 28 mis-logged Pick props cleanly into propshadow.
+   4. Fix T-30 lock-check gaps & backfill missing lock checks from logged pre-game DraftKings close prices:
+      - Adds v215LockCatchup for late-added or near-tip pre-game Picks missed by the tight [-2, lead+2] window.
+      - Backfills missing lock checks in MLOG where real DraftKings pre-game close prices exist in V207_LL / siblings. ===== */
+APP_BUILD = 215;
+if (typeof V160 !== 'undefined') V160.VER = 215;
+
+const V215_LS_REPAIR = 'bl_v215_repair_v1';
+const V215_LS_UI = 'bl_v215_ui_v1';
+const V215_PAUSE_AT = (typeof V207_PAUSE_AT === 'number') ? V207_PAUSE_AT : Date.parse('2026-11-26T00:00:00Z');
+const V215_V212_AT = Date.UTC(2026, 10, 27, 3, 2);   // Nov 26 19:02 PT
+const V215_V214_AT = Date.UTC(2026, 10, 27, 4, 17);  // Nov 26 20:17 PT
+
+const V215 = window.V215 = {
+  repairing: false,
+  repaired: false,
+  lastRepair: null,
+  caughtLocks: 0,
+  wouldGood: new Set()
+};
+
+/* ---------- 1) Shared exclusion & dedup helpers ---------- */
+function v215IsPausedProp(o){
+  if (!o || o.b !== 'props') return false;
+  const ts = +o.t || +o.at || 0;
+  return ts >= V215_PAUSE_AT;
+}
+
+function v215IsModelOrCoord(o){
+  if (!o) return false;
+  return o.ms === 'coord' || o.ms === 'model' ||
+    o.msrc === 'coord' || o.msrc === 'model' ||
+    o.src === 'coord' || o.src === 'model';
+}
+
+function v215BetKey(o){
+  if (!o) return '';
+  try{
+    if (typeof mlogBetKey === 'function') return mlogBetKey(o);
+  }catch(e){}
+  if (o.b === 'props'){
+    return `p|${String(o.pn || o.pid || '').toLowerCase()}|${o.k || ''}|${String(o.sd || '').toLowerCase()}|${o.pt == null ? '' : +o.pt}`;
+  }
+  return `g|${o.ev}|${o.mk || ''}|${String(o.sd || '').toLowerCase()}`;
+}
+
+function v215CoordModelKeys(rows){
+  const set = new Set();
+  if (!rows) return set;
+  for (const o of rows){
+    if (!o || !v215IsModelOrCoord(o)) continue;
+    const call = o.sv ? o.sv : o.v;
+    if (call !== 'good' && o.v !== 'good') continue;
+    const k = v215BetKey(o);
+    if (k) set.add(k);
+  }
+  return set;
+}
+
+function v215DayCoordModelKeys(d){
+  const set = new Set();
+  if (typeof MLOG === 'undefined' || !MLOG.raw) return set;
+  const days = d ? [v131DayAdd(d, -1), d, v131DayAdd(d, 1)] : [...MLOG.raw.keys()];
+  for (const dd of days){
+    const m = MLOG.raw.get(dd);
+    if (!m) continue;
+    for (const o of m.values()){
+      if (!o || !v215IsModelOrCoord(o)) continue;
+      const call = o.sv ? o.sv : o.v;
+      if (call !== 'good' && o.v !== 'good') continue;
+      const k = v215BetKey(o);
+      if (k) set.add(k);
+    }
+  }
+  return set;
+}
+
+(function v215ExclusionHooks(){
+  if (typeof v153BoardPick === 'function'){
+    const base = v153BoardPick;
+    v153BoardPick = function(o){
+      if (!o || v215IsModelOrCoord(o) || v215IsPausedProp(o)) return false;
+      return base.apply(this, arguments);
+    };
+  }
+  if (typeof v160Counted === 'function'){
+    const base = v160Counted;
+    v160Counted = function(o){
+      if (!o || v215IsModelOrCoord(o) || v215IsPausedProp(o)) return false;
+      return base.apply(this, arguments);
+    };
+  }
+  if (typeof v131Keep === 'function'){
+    const base = v131Keep;
+    v131Keep = function(c){
+      if (!c || v215IsModelOrCoord(c) || v215IsPausedProp(c)) return false;
+      return base.apply(this, arguments);
+    };
+  }
+  if (typeof v206Official === 'function'){
+    const base206 = v206Official;
+    v206Official = function(dayRows){
+      const out = base206.apply(this, arguments) || [];
+      const cmKeys = v215CoordModelKeys(dayRows);
+      return out.filter(o => !v215IsModelOrCoord(o) && !v215IsPausedProp(o) && !(cmKeys.has(v215BetKey(o)) && o.ms !== 'sharp'));
+    };
+  }
+  // Fix v163DedupRows: always include teams so distinct games formatted as "Home ML" never collapse
+  if (typeof v163DedupRows === 'function'){
+    v163DedupRows = function(rows){
+      const seen = new Set(), out = [];
+      for (const r of rows || []){
+        const line = String(r.line || '').toLowerCase().replace(/\s+/g, ' ').trim();
+        const tm = String(r.teams || '').toLowerCase().replace(/\s+/g, ' ').trim();
+        const k = `${r.d}|${line}|${tm}`;
+        if (seen.has(k)) continue;
+        seen.add(k);
+        out.push(r);
+      }
+      return out;
+    };
+    window.v163DedupRows = v163DedupRows;
+  }
+})();
+
+/* ---------- 2) Frozen POTD history, lock-price grading & going-forward entries ---------- */
+(function v215PotdHooks(){
+  // Restore rows.__d preservation & strict shown-only behavior when V153.rec > 0
+  if (typeof v131RowsFor === 'function'){
+    const baseRf = v131RowsFor;
+    v131RowsFor = function(d){
+      const r = baseRf.apply(this, arguments);
+      if (r && typeof r === 'object'){
+        try{ Object.defineProperty(r, '__d', { value: d, configurable: true, enumerable: false, writable: true }); }catch(e){}
+      }
+      return r;
+    };
+  }
+
+  // Strict v153Shown: uses only pre-tip shown entries not dropped before tip, graded at lock price (lpr),
+  // excludes coord/model plays and paused props (>= V215_PAUSE_AT), and uses sportsbook copies cleanly.
+  window.v153Shown = v153Shown = function(d, rowsIn){
+    const out = [];
+    const D = typeof v153DayStore === 'function' ? v153DayStore(d) : null;
+    if (!D) return out;
+    const want = { games: new Map(), props: new Map() };
+    for (const b of ['games', 'props']){
+      if (b === 'props' && d >= '20261126') continue;
+      const E = D[b] || {};
+      for (const k in E){
+        const e = E[k];
+        if (!v153WasShown(e)) continue;
+        if (b === 'props' && (+e.st || +e.at || 0) >= V215_PAUSE_AT) continue;
+        want[b].set(k, e);
+      }
+    }
+    if (!want.games.size && !want.props.size) return out;
+
+    const cmKeys = v215DayCoordModelKeys(d);
+    const sbOnly = typeof v163Src !== 'function' || v163Src() !== 'all';
+    const cand = new Map();
+    const better = (a, c) => {
+      const s = o => [
+        o.s === 'sb' ? 0 : 1,
+        o.lkd ? 0 : 1,
+        o.lpr != null ? 0 : 1,
+        o.res && o.res !== 'ungradeable' ? 0 : 1,
+        o.sv === 'good' ? 0 : 1,
+        o.v === 'good' ? 0 : 1
+      ];
+      const x = s(a), y = s(c);
+      for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return x[i] < y[i];
+      return false;
+    };
+
+    const consider = o => {
+      if (!o || !o.b) return;
+      if (v215IsModelOrCoord(o) || v215IsPausedProp(o)) return;
+      if (sbOnly && typeof v210CleanSbRow === 'function' && !v210CleanSbRow(null, o)) return;
+      if (o.bad === 'v200' || o.bad === 'v189' || o._v200bad || o.bad === 'v210pm' || o.legacyPm) return;
+      const bk = v215BetKey(o);
+      if (bk && cmKeys.has(bk) && o.ms !== 'sharp') return;
+      const W = want[o.b];
+      if (!W) return;
+      for (const k of v153RowKeys(o)){
+        if (W.has(k)){
+          const c = cand.get(o.b + '#' + k);
+          if (!c || better(o, c)) cand.set(o.b + '#' + k, o);
+        }
+      }
+    };
+
+    try{
+      if (typeof MLOG !== 'undefined' && MLOG.raw){
+        for (const dd of [v131DayAdd(d, -1), d, v131DayAdd(d, 1)]){
+          const m = MLOG.raw.get(dd);
+          if (m) for (const o of m.values()) consider(o);
+        }
+      }
+    }catch(e){}
+    for (const o of (rowsIn || [])) consider(o);
+    try{
+      if (typeof V131 !== 'undefined' && V131.rows && V131.rows.get(d)){
+        for (const o of V131.rows.get(d)) consider(o);
+      }
+    }catch(e){}
+
+    for (const o of cand.values()){
+      const pr = o.lpr != null && isFinite(+o.lpr) ? +o.lpr : +o.pr;
+      if (!isFinite(pr) || pr < -250) continue;
+      out.push(Object.assign({}, o, { pr, v: 'good' }));
+    }
+    return out;
+  };
+
+  // Make v131PotdOfDay NEVER fall back to retroactive simulation when V153.rec > 0
+  if (typeof v131PotdOfDay === 'function'){
+    const basePotd = v131PotdOfDay;
+    v131PotdOfDay = function(rows, pr){
+      if (typeof V153 !== 'undefined' && V153.rec > 0){
+        const d = rows && rows.__d;
+        return d ? v153Shown(d, rows) : [];
+      }
+      const keep = (rows || []).filter(c => !(c && (v215IsPausedProp(c) || v215IsModelOrCoord(c))));
+      if (rows && rows.__d){
+        try{ Object.defineProperty(keep, '__d', { value: rows.__d, configurable: true, enumerable: false, writable: true }); }catch(e){}
+      }
+      return basePotd.call(this, keep, pr);
+    };
+  }
+
+  // Override v142AdminIndex so 'potd' reads v153Shown(d) directly across all days (never simulated)
+  // and 'good'/'locked' filter out coord/model/paused-prop keys consistently
+  if (typeof v142AdminIndex === 'function'){
+    const baseIdx = v142AdminIndex;
+    v142AdminIndex = function(m){
+      if (m !== 'potd') return baseIdx.apply(this, arguments);
+      const days = {}, months = {};
+      try{
+        const first = (typeof V131 !== 'undefined' && V131.first) ? V131.first : '20261119';
+        const today = typeof v131Day === 'function' ? v131Day(Date.now()) : (typeof uniDay === 'function' ? uniDay(Date.now()) : '');
+        for (let d = first; d <= today; d = v131DayAdd(d, 1)){
+          const shown = v153Shown(d, typeof v131RowsFor === 'function' ? v131RowsFor(d) : null);
+          for (const c of shown){
+            if (!c || !c.res || c.res === 'ungradeable' || c.res === 'void') continue;
+            const pr = c.lpr != null ? +c.lpr : +c.pr;
+            if (!isFinite(pr) || pr < -250) continue;
+            const e = days[d] || (days[d] = v142E());
+            const z = c.b === 'props' ? e.p : e.g;
+            if (c.res === 'win'){
+              z.w++;
+              z.u += (pr > 0 ? pr / 100 : 100 / (-pr));
+              z.s += 1;
+            } else if (c.res === 'loss'){
+              z.l++;
+              z.u -= 1;
+              z.s += 1;
+            } else if (c.res === 'push'){
+              z.p++;
+            }
+          }
+        }
+      }catch(e){ console.warn('v215 potd index', e); }
+      return { days, months, kind: 'model' };
+    };
+  }
+
+  // Ensure v147ModelRows('potd') also reads v153Shown(d) directly at lock price,
+  // and v147ModelRows('good') excludes coord/model/paused-prop bet keys cleanly
+  if (typeof v147ModelRows === 'function'){
+    const baseMr = v147ModelRows;
+    v147ModelRows = function(metric, from, to){
+      try{ if (typeof v163Rebucket === 'function') v163Rebucket(); }catch(e){}
+      if (metric === 'potd'){
+        const out = [];
+        try{
+          if (typeof v148LearnNames === 'function') v148LearnNames();
+          const first = (typeof V131 !== 'undefined' && V131.first) ? V131.first : '20261119';
+          const today = typeof v131Day === 'function' ? v131Day(Date.now()) : '';
+          const lo = from > first ? from : first;
+          const hi = to < today ? to : today;
+          for (let d = lo; d <= hi; d = v131DayAdd(d, 1)){
+            for (const o of v153Shown(d, typeof v131RowsFor === 'function' ? v131RowsFor(d) : null)){
+              if (!o || !o.res || o.res === 'ungradeable') continue;
+              const price = o.lpr != null ? +o.lpr : +o.pr;
+              if (!isFinite(price) || price < -250) continue;
+              out.push({
+                d,
+                tier: 'potd',
+                line: v147RowLine(o),
+                teams: typeof v148Match === 'function' ? v148Match(o) : (o.gm || String(o.l || '').toUpperCase()),
+                price,
+                res: o.res,
+                u: v147Unit(o.res, price),
+                t: +o.t || 0,
+                s: o.s || ''
+              });
+            }
+          }
+        }catch(e){ console.warn('v215 potd rows', e); }
+        return v163DedupRows(out);
+      }
+      if (metric === 'good'){
+        const out = [];
+        try{
+          if (typeof v148LearnNames === 'function') v148LearnNames();
+          for (const d of [...MLOG.raw.keys()].sort()){
+            if (d < from || d > to) continue;
+            const m = MLOG.raw.get(d);
+            if (!m || !m.size) continue;
+            const rows = [...m.values()];
+            const cmKeys = v215CoordModelKeys(rows);
+            const filtered = rows.filter(o => {
+              if (!v160Counted(o)) return false;
+              const bk = v215BetKey(o);
+              if (bk && cmKeys.has(bk) && o.ms !== 'sharp') return false;
+              return true;
+            });
+            const pick = mlogOnePerBet(filtered);
+            if (!pick.length) continue;
+            const P = new Set(v153Shown(d, null).map(c => v215BetKey(c)));
+            for (const o of pick){
+              if (!o.res || o.res === 'ungradeable') continue;
+              const price = typeof v163Px === 'function' ? v163Px(o) : (o.lpr != null ? +o.lpr : +o.pr);
+              out.push({
+                d,
+                tier: P.has(v215BetKey(o)) ? 'potd' : 'picks',
+                line: v147RowLine(o),
+                teams: typeof v148Match === 'function' ? v148Match(o) : (o.gm || String(o.l || '').toUpperCase()),
+                price,
+                res: o.res,
+                u: v147Unit(o.res, price),
+                t: +o.t || 0,
+                s: o.s || ''
+              });
+            }
+          }
+        }catch(e){ console.warn('v215 good rows', e); }
+        return v163DedupRows(out);
+      }
+      return v163DedupRows(baseMr.apply(this, arguments));
+    };
+  }
+
+  // Never allow v183Hold or v183Select to hold/claim paused props or coord/model plays into POTD,
+  // and always ensure today's Pacific day has an explicit POTD history entry (even when 0 qualify).
+  if (typeof v183Hold === 'function'){
+    const baseHold = v183Hold;
+    v183Hold = function(){
+      try{
+        const St = typeof v131Store === 'function' ? v131Store() : null;
+        if (St && St.days){
+          const today = typeof v131Day === 'function' ? v131Day(Date.now()) : '';
+          const D = St.days[today];
+          if (D && D.games){
+            const playMap = new Map();
+            for (const p of ((typeof plays !== 'undefined' && plays) || [])){
+              if (p && p.g) playMap.set(`${p.g.eventId}|${p.mk}|${p.side}`, p);
+            }
+            for (const k of Object.keys(D.games)){
+              const p = playMap.get(k);
+              if (p && (p._v214Src === 'coord' || p._v212Src === 'model')){
+                if (D.games[k] && !D.games[k].drop) delete D.games[k];
+              }
+            }
+          }
+          if (D && D.props && typeof V207_PAUSE_AT !== 'undefined'){
+            for (const k of Object.keys(D.props)){
+              const e = D.props[k];
+              if (e && (+e.st || +e.at || 0) >= V215_PAUSE_AT && !e.drop) delete D.props[k];
+            }
+          }
+        }
+      }catch(e){}
+      return baseHold.apply(this, arguments);
+    };
+  }
+
+  function v215EnsurePotdDayEntry(d){
+    try{
+      if (!d || typeof v154Pub !== 'function' || !v154Pub()) return;
+      const St = typeof v131Store === 'function' ? v131Store() : null;
+      if (!St || !St.days) return;
+      if (!St.days[d]){
+        St.days[d] = { games: {}, props: {}, none: 1, at: Date.now() };
+        if (typeof v131StoreSave === 'function') v131StoreSave();
+        if (typeof v132Col === 'function'){
+          const col = v132Col();
+          if (col) col.doc(d).set({ d, games: {}, props: {}, none: 1, at: Date.now() }, { merge: true }).catch(() => {});
+        }
+      }
+    }catch(e){}
+  }
+
+  if (typeof v131Select === 'function'){
+    const baseSel = v131Select;
+    v131Select = function(){
+      const sw = [];
+      try{
+        // Temporarily mask coord/model plays and paused props so v183Select never claims them into POTD
+        if (typeof plays !== 'undefined' && Array.isArray(plays)){
+          for (const x of plays){
+            if (x && x.verdict === 'good' && (x._v214Src === 'coord' || x._v212Src === 'model')){
+              sw.push({ x, v: x.verdict });
+              x.verdict = 'watch';
+            }
+          }
+        }
+        if (typeof V207_PAUSE_AT !== 'undefined' && typeof props !== 'undefined' && Array.isArray(props)){
+          for (const p of props){
+            if (p && p.verdict === 'good'){
+              sw.push({ x: p, v: p.verdict });
+              p.verdict = 'watch';
+            }
+          }
+        }
+      }catch(e){}
+      let out = [];
+      try{ out = baseSel.apply(this, arguments); }
+      finally{
+        for (const s of sw) s.x.verdict = s.v;
+      }
+      try{
+        if (typeof v131Day === 'function') v215EnsurePotdDayEntry(v131Day(Date.now()));
+      }catch(e){}
+      return out;
+    };
+  }
+})();
+
+/* ---------- 3) Enforced v214/v212 exclusions in V145, MLOG.sums, props pause & propshadow ---------- */
+(function v215ResultsAndPropsHooks(){
+  // Rebuild v163Pack & v145DayStat cleanly so coord/model bet-keys and paused props NEVER leak into Picks/Results
+  window.v163Pack = v163Pack = function(rows, src){
+    const cmKeys = v215CoordModelKeys(rows);
+    const keep = (rows || []).filter(o => {
+      if (!o || v215IsModelOrCoord(o) || v215IsPausedProp(o)) return false;
+      if (typeof v153BoardPick === 'function' && !v153BoardPick(o)) return false;
+      if (typeof v163SrcOk === 'function' && !v163SrcOk(o, src)) return false;
+      const bk = v215BetKey(o);
+      if (bk && cmKeys.has(bk) && o.ms !== 'sharp') return false;
+      return true;
+    });
+    const e = v142E();
+    for (const o of mlogOnePerBet(keep)){
+      v145Grade(o.b === 'props' ? e.p : e.g, o, v163Px(o));
+    }
+    return v142Pack(e);
+  };
+
+  if (typeof v145DayStat === 'function'){
+    v145DayStat = function(m){
+      const allRows = [...m.values()];
+      const cmKeys = v215CoordModelKeys(allRows);
+      const sbRows = allRows.filter(o => v210CleanSbRow(null, o));
+      const goodPack = v163Pack(sbRows, 'sb');
+      const el = v142E();
+      const locked = mlogOnePerBet(sbRows.filter(o => {
+        if (!o || !o.lkd) return false;
+        if (v215IsModelOrCoord(o) || v215IsPausedProp(o)) return false;
+        const bk = v215BetKey(o);
+        if (bk && cmKeys.has(bk) && o.ms !== 'sharp') return false;
+        return typeof v163FloorOk !== 'function' || v163FloorOk(o);
+      }));
+      for (const o of locked) v145Grade(o.b === 'props' ? el.p : el.g, o, o.lpr != null ? o.lpr : o.pr);
+      return {
+        good: goodPack || v142Pack(v142E()),
+        ga: goodPack || v142Pack(v142E()),
+        locked: v142Pack(el),
+        n: m.size,
+        v153: 1,
+        v160: 1,
+        v163: 1,
+        v210: 1,
+        v215: 1
+      };
+    };
+  }
+
+  if (typeof v145RefreshStats === 'function'){
+    const baseRf = v145RefreshStats;
+    v145RefreshStats = function(){
+      try{
+        if (typeof V145 !== 'undefined' && V145.stat){
+          for (const d in V145.stat){
+            const s = V145.stat[d];
+            if (s && !s.v215 && typeof MLOG !== 'undefined' && MLOG.raw && MLOG.raw.has(d)) delete V145.stat[d];
+          }
+        }
+      }catch(e){}
+      return baseRf.apply(this, arguments);
+    };
+  }
+
+  if (typeof MLOG !== 'undefined' && MLOG.sums){
+    const fix = x => (x && x.final && !x.v215) ? Object.assign({}, x, { final: false, dd: 0 }) : x;
+    const set0 = MLOG.sums.set.bind(MLOG.sums);
+    MLOG.sums.set = function(k, x){ return set0(k, fix(x)); };
+    for (const [k, x] of [...MLOG.sums]) set0(k, fix(x));
+  }
+
+  if (typeof mlogWriteFinalSums === 'function'){
+    mlogWriteFinalSums = async function(){
+      if (typeof mlogOn === 'function' && !mlogOn()) return;
+      if (typeof v154Pub === 'function' && !v154Pub()) return;
+      try{ if (typeof v157Sweep === 'function') v157Sweep(); }catch(e){}
+      try{ if (typeof v163Rebucket === 'function') v163Rebucket(); }catch(e){}
+      const now = Date.now(), cut = mlogDay(now - 86400000);
+      const db = mlogFS();
+      let w = 0;
+      for (const [day, m] of MLOG.raw){
+        if (day > cut || !m || !m.size) continue;
+        const s = MLOG.sums.get(day);
+        if (s && s.v215 && s.v210 && s.v163 && s.final && s.dd && s.n === m.size) continue;
+        const sbRows = [...m.values()].filter(o => v210CleanSbRow(null, o));
+        const open = sbRows.filter(o => !o.res).length;
+        const final = open === 0 || day <= mlogDay(now - 4 * 86400000);
+        if (!final) continue;
+        const one = mlogOnePerBet(sbRows.filter(o => !v215IsModelOrCoord(o) && !v215IsPausedProp(o)));
+        const agg = {};
+        for (const o of one) mlogAggAdd(agg, o);
+        for (const k in agg) agg[k][4] = Math.round(agg[k][4] * 100) / 100;
+        const bp = v163Pack(sbRows, 'sb');
+        const body = { d: day, final: true, dd: 1, v157: 1, v160: 1, v163: 1, v210: 1, v215: 1, n: m.size, nb: one.length, agg, bp, bpa: bp, at: now };
+        try{ await db.collection('modelSum').doc(day).set(body); MLOG.sums.set(day, body); w++; }catch(e){ break; }
+        if (w >= 8) break;
+      }
+    };
+  }
+
+  // Enforce props pause in uniPropModel so uniCaptureProps & v200RefreshPropsAtLock NEVER emit v:'good'
+  if (typeof uniPropModel === 'function'){
+    const baseUpm = uniPropModel;
+    uniPropModel = function(gm, pid, kind, line, side){
+      const res = baseUpm.apply(this, arguments);
+      if (res && res.v === 'good' && typeof V207_PAUSE_AT !== 'undefined'){
+        try{
+          if (gm && gm.ev != null) V215.wouldGood.add(`prop:${gm.ev}:${pid}:${kind}:${side}:${line}`);
+        }catch(e){}
+        return Object.assign({}, res, { v: 'watch', _wouldGood: 1 });
+      }
+      return res;
+    };
+  }
+
+  // Capture paused would-be Pick props into propshadow from BOTH props[] and UNI at T-30
+  window.v215PsLockFromUni = function(){
+    if (typeof v207PsLoad !== 'function' || typeof UNI === 'undefined') return 0;
+    const L = v207PsLoad(), now = Date.now();
+    let n = 0;
+    for (const r of UNI.values()){
+      if (!r || r.b !== 'props' || r.src !== 'sb') continue;
+      if (!(r._v207p || r.wouldGood)) continue;
+      if (+r.t < V215_PAUSE_AT) continue;
+      if (L.r[r.i]) continue;
+      const mins = (r.t - now) / 60000;
+      if (mins > 32 || mins < -2) continue;
+      const pr = r.lk && r.lk.price != null ? +r.lk.price : +r.price;
+      if (!isFinite(pr) || Math.abs(pr) < 100 || pr < (typeof V207_FLOOR === 'number' ? V207_FLOOR : -250)) continue;
+      L.r[r.i] = {
+        id: r.i, ev: String(r.ev || ''), l: r.l || '', t: +r.t, at: now,
+        pid: r.pid || '', pn: r.pn || '', k: r.kind || '', sd: r.side || '', pt: +r.pt,
+        pr: Math.round(pr), p: r.p != null ? Math.round(r.p * 1000) / 1000 : null
+      };
+      n++;
+    }
+    return n;
+  };
+
+  if (typeof v207PsLock === 'function'){
+    const basePsLock = v207PsLock;
+    v207PsLock = function(){
+      try{ if (typeof v207Sweep === 'function') v207Sweep(); }catch(e){}
+      const n1 = basePsLock.apply(this, arguments) || 0;
+      const n2 = v215PsLockFromUni();
+      if ((n1 + n2) > 0 && typeof v154Pub === 'function' && v154Pub() && typeof V207 !== 'undefined' && V207.gotPs && typeof v154Put === 'function'){
+        try{ v154Put('propshadow', { at: Date.now(), v: 215, r: v207PsLoad().r }); }catch(e){}
+      }
+      return n1 + n2;
+    };
+  }
+
+  if (typeof v200RefreshPropsAtLock === 'function'){
+    const baseRpl = v200RefreshPropsAtLock;
+    v200RefreshPropsAtLock = async function(){
+      const r = await baseRpl.apply(this, arguments);
+      try{
+        if (typeof v207Sweep === 'function') v207Sweep();
+        if (typeof v207PsLock === 'function') v207PsLock();
+      }catch(e){}
+      return r;
+    };
+  }
+})();
+
+/* ---------- 4) Reliable coord/model tagging, rank boost, mlogPush guard & V213 sync ---------- */
+(function v215TaggingAndSyncHooks(){
+  // Helper: find whether a game row belongs to coord or model (live plays[] or V165.sh fallback)
+  function v215ResolveGameSource(ev, mk, side){
+    if (typeof plays !== 'undefined' && Array.isArray(plays)){
+      const play = plays.find(p => p && p.g && String(p.g.eventId) === String(ev) && p.mk === mk && p.side === side);
+      if (play){
+        if (play._v214Src === 'coord' && play.verdict === 'good') return { ms: 'coord', play };
+        if (play._v212Src === 'model' && play.verdict === 'good') return { ms: 'model', play };
+      }
+    }
+    try{
+      if (typeof V165 !== 'undefined' && V165.sh && typeof playResultKey === 'function'){
+        const k = `${ev}|${mk}|${side}`;
+        if (V165.sh.c && V165.sh.c.has(k)) return { ms: 'coord', play: null, info: V165.sh.c.get(k) };
+        if (V165.sh.m && V165.sh.m.has(k)) return { ms: 'model', play: null };
+      }
+    }catch(e){}
+    return null;
+  }
+
+  if (typeof uniUpsert === 'function'){
+    const baseUp = uniUpsert;
+    uniUpsert = function(b, src, id, rowBase, snap){
+      let resolved = null;
+      let nextSnap = snap;
+      try{
+        if (b === 'props' && rowBase && ((+rowBase.t || Date.now()) >= V215_PAUSE_AT) && nextSnap){
+          if (nextSnap.v === 'good' || nextSnap.sv === 'good'){
+            nextSnap = Object.assign({}, nextSnap, {
+              v: nextSnap.v === 'good' ? 'watch' : nextSnap.v,
+              sv: nextSnap.sv === 'good' ? 'watch' : nextSnap.sv
+            });
+          }
+        }
+        if (b === 'games' && src === 'sb' && rowBase && typeof UNI !== 'undefined'){
+          resolved = v215ResolveGameSource(rowBase.ev, rowBase.mk, rowBase.side);
+          if (resolved){
+            const ex = UNI.get(id);
+            if (ex && ex.y == null && ex.msrc !== resolved.ms) ex.at = 0;
+          }
+        }
+      }catch(e){}
+
+      const r = baseUp.call(this, b, src, id, rowBase, nextSnap);
+      try{
+        if (r && b === 'props' && (+r.t || +r.at || 0) >= V215_PAUSE_AT){
+          let wg = !!(V215.wouldGood.has(id) || (snap && snap._wouldGood));
+          if (!wg && typeof props !== 'undefined' && Array.isArray(props)){
+            const bp = props.find(p => p && p.id === id);
+            if (bp && bp._v207p) wg = true;
+          }
+          if (wg){ r._v207p = 1; r.wouldGood = 1; }
+          if (r.v === 'good'){ r.v = 'watch'; r._v207p = 1; r.wouldGood = 1; }
+          if (r.sv === 'good'){ r.sv = 'watch'; r._v207p = 1; r.wouldGood = 1; }
+          if (r.lk){
+            if (r.lk.v === 'good'){ r.lk.v = 'watch'; r._v207p = 1; r.wouldGood = 1; }
+            if (r.lk.sv === 'good'){ r.lk.sv = 'watch'; r._v207p = 1; r.wouldGood = 1; }
+          }
+        }
+        if (r && b === 'games' && src === 'sb' && resolved){
+          r.msrc = resolved.ms;
+          r.ms = resolved.ms;
+          if (resolved.ms === 'coord' && resolved.info && !r.sp && resolved.info[1]) r.sp = resolved.info[1];
+          if (r.lk && r.lk.sv === 'good'){
+            r.lk.msrc = resolved.ms;
+            if (r.sp) r.lk.sp = r.sp;
+          }
+        }
+      }catch(e){}
+      return r;
+    };
+  }
+
+  if (typeof mlogCompact === 'function'){
+    const baseMc = mlogCompact;
+    mlogCompact = function(r){
+      const out = baseMc.apply(this, arguments);
+      try{
+        if (!out || !out[1] || !r) return out;
+        const o = out[1];
+        if (r.b === 'props' && (+r.t || +r.at || 0) >= V215_PAUSE_AT){
+          if (o.v === 'good'){ o.v = 'watch'; o.ps = 1; }
+          if (o.sv === 'good'){ o.sv = 'watch'; o.ps = 1; }
+          if (o.lv === 'good'){ o.lv = 'watch'; o.ps = 1; }
+          if (r._v207p || r.wouldGood) o.ps = 1;
+        }
+        if (r.b === 'games' && (r.msrc === 'coord' || r.ms === 'coord' || r.msrc === 'model' || r.ms === 'model')){
+          o.ms = r.msrc || r.ms;
+          if (r.sp && !o.sp) o.sp = r.sp;
+        }
+      }catch(e){}
+      return out;
+    };
+  }
+
+  if (typeof mlogRank === 'function'){
+    const baseRk = mlogRank;
+    mlogRank = function(o){
+      const r = baseRk.apply(this, arguments);
+      if (r < 0 || !o) return r;
+      let tie = 0;
+      if (o.ms === 'coord') tie += 0.30;
+      else if (o.ms === 'model') tie += 0.25;
+      if (o.ps) tie += 0.05;
+      return r + tie;
+    };
+  }
+
+  if (typeof v200RowSig === 'function'){
+    const baseSig = v200RowSig;
+    v200RowSig = function(o){
+      const s = baseSig.apply(this, arguments);
+      return o ? `${s}|${o.ms || ''}|${o.ps ? 1 : 0}|${o.lkd ? 1 : 0}|${o.lpr ?? ''}` : s;
+    };
+  }
+
+  // Ensure mlogPush only runs on the publisher (restores v154Gate overwritten by v200)
+  if (typeof mlogPush === 'function'){
+    const basePush = mlogPush;
+    mlogPush = async function(){
+      if (typeof v154Pub === 'function' && !v154Pub()) return 0;
+      return basePush.apply(this, arguments);
+    };
+  }
+
+  // Keep /p/board version accurate and records fresh
+  if (typeof v154Put === 'function'){
+    const basePut = v154Put;
+    v154Put = function(key, obj){
+      if (key === 'board' && obj && Array.isArray(obj.g)){
+        try{
+          obj = Object.assign({}, obj, {
+            v: 215,
+            cr: typeof v214AllRecords === 'function' ? v214AllRecords() : obj.cr,
+            mr: typeof v212ModelRecord === 'function' ? v212ModelRecord() : obj.mr
+          });
+        }catch(e){}
+      }
+      if (key === 'paperlog' && typeof V207 !== 'undefined' && V207.gotPaper && typeof V213 !== 'undefined'){
+        V213.got = true;
+      }
+      return basePut.call(this, key, obj);
+    };
+  }
+
+  // After v214Warmup completes, force re-capture of coord/model UNI rows so ms is stamped immediately
+  if (typeof v214Warmup === 'function'){
+    const baseWarm = v214Warmup;
+    v214Warmup = async function(force){
+      const ok = await baseWarm.apply(this, arguments);
+      try{
+        if (ok && typeof UNI !== 'undefined' && typeof plays !== 'undefined' && Array.isArray(plays)){
+          let needCap = 0;
+          for (const p of plays){
+            if (!p || !p.g || p.verdict !== 'good' || (!p._v214Src && !p._v212Src)) continue;
+            const ms = p._v214Src === 'coord' ? 'coord' : p._v212Src === 'model' ? 'model' : '';
+            if (!ms) continue;
+            for (const r of UNI.values()){
+              if (r && r.b === 'games' && r.src === 'sb' && String(r.ev) === String(p.g.eventId) && r.mk === p.mk && r.side === p.side && r.y == null && r.msrc !== ms){
+                r.at = 0;
+                needCap++;
+              }
+            }
+          }
+          if (needCap && typeof uniCaptureGames === 'function') uniCaptureGames();
+        }
+      }catch(e){}
+      return ok;
+    };
+  }
+
+  // Fix V213.got chicken-and-egg sync when paperlog didn't have v213 yet
+  if (typeof v207LogMerge === 'function'){
+    const baseLm = v207LogMerge;
+    v207LogMerge = function(o){
+      const r = baseLm.apply(this, arguments);
+      try{ if (typeof V213 !== 'undefined' && o) V213.got = true; }catch(e){}
+      return r;
+    };
+  }
+
+  // Keep V214.crec & V212.mrec & LEARN.* synced after mlogLoad
+  if (typeof mlogLoad === 'function'){
+    const baseMl = mlogLoad;
+    mlogLoad = async function(){
+      const r = await baseMl.apply(this, arguments);
+      try{
+        if (typeof v214SyncLearner === 'function') v214SyncLearner();
+        if (typeof v212SyncLearner === 'function') v212SyncLearner();
+      }catch(e){}
+      return r;
+    };
+  }
+})();
+
+/* ---------- 5) Reliable T-30 lock catchup so game Picks never miss a lock check ---------- */
+async function v215LockCatchup(){
+  if (typeof UNI === 'undefined' || typeof UNI_ST === 'undefined' || !UNI_ST.ready) return 0;
+  if (typeof v154Pub === 'function' && !v154Pub()) return 0;
+  const now = Date.now();
+  const leadG = typeof lockLeadMins === 'function' ? lockLeadMins('games') : 30;
+  let caught = 0;
+  for (const r of UNI.values()){
+    if (!r || r.b !== 'games' || r.src !== 'sb' || r.y != null) continue;
+    const isPick = (r.sv === 'good' || r.v === 'good');
+    if (!isPick) continue;
+    const mins = (r.t - now) / 60000;
+    // Catch Picks within [T-leadG-2 .. T+8m] that missed v200LockPass or promoted after an earlier lock
+    if (mins > leadG + 2 || mins < -8) continue;
+    const needUpdate = !r.lk || !r.lk._v200 || (r.sv === 'good' && r.lk.sv !== 'good' && mins >= -2);
+    if (!needUpdate) continue;
+    // Refresh price from live games[] if available and still pregame
+    try{
+      const g = (typeof games !== 'undefined' && Array.isArray(games)) ? games.find(x => x && String(x.eventId) === String(r.ev)) : null;
+      if (g && g.state === 'pre' && g.analysis && g.analysis[r.mk] && g.analysis[r.mk].sides && g.analysis[r.mk].sides[r.side]){
+        const sd = g.analysis[r.mk].sides[r.side];
+        if (sd && sd.best && sd.best.price != null && isFinite(+sd.best.price)) r.price = +sd.best.price;
+      }
+    }catch(e){}
+    if (r.price == null || !isFinite(+r.price)) continue;
+    r.lk = {
+      price: +r.price,
+      v: r.v,
+      sv: r.sv || r.v,
+      p: r.p,
+      u: r.u,
+      tu: r.tu,
+      at: now,
+      lmn: Math.round(mins * 10) / 10,
+      _v200: 1,
+      msrc: r.msrc,
+      sp: r.sp
+    };
+    if (typeof UNI_DIRTY !== 'undefined') UNI_DIRTY.add(r.i);
+    if (typeof mlogQueue === 'function') mlogQueue(r);
+    caught++;
+  }
+  if (caught){
+    V215.caughtLocks += caught;
+    try{ if (typeof uniFlush === 'function') await uniFlush(); }catch(e){}
+    try{ if (typeof mlogPush === 'function') await mlogPush(); }catch(e){}
+  }
+  return caught;
+}
+
+(function v215WrapLockPass(){
+  if (typeof v200LockPass !== 'function') return;
+  const baseLp = v200LockPass;
+  v200LockPass = async function(){
+    const r = await baseLp.apply(this, arguments);
+    try{ await v215LockCatchup(); }catch(e){}
+    return r;
+  };
+})();
+
+/* ---------- 6) One-time local cache reset on every device ---------- */
+(function v215LocalReset(){
+  try{
+    if (localStorage.getItem(V215_LS_UI) === '1') return;
+    for (let i = localStorage.length - 1; i >= 0; i--){
+      const k = localStorage.key(i);
+      if (k && (
+        k.startsWith('bl_v131_rows_') ||
+        k === 'bl_v153_potd' ||
+        k === 'bl_v163_rows' ||
+        k === 'bl_v145_pub2' ||
+        k === 'bl_v145_pubj' ||
+        k === 'bl_v214_crec_v1' ||
+        k === 'bl_v212_mrec_v1'
+      )) localStorage.removeItem(k);
+    }
+    if (typeof V145 !== 'undefined') V145.stat = {};
+    if (typeof V163R !== 'undefined'){ V163R.rows = null; V163R.rowsAt = 0; }
+    if (typeof V142 !== 'undefined'){ V142.lastPubJ = ''; V142.pub2 = null; V142.pub2At = 0; }
+    if (typeof V153 !== 'undefined'){ V153.hist = { days: {}, at: 0 }; }
+    if (typeof V214 !== 'undefined'){ V214.crec = null; }
+    if (typeof V212 !== 'undefined'){ V212.mrec = null; }
+    localStorage.setItem(V215_LS_UI, '1');
+  }catch(e){}
+})();
+
+/* ---------- 7) One-time publisher repair: MLOG, propshadow, POTD history, missing locks, sums ---------- */
+function v215ClosePriceFromLines(ll, d, o){
+  try{
+    if (!ll || !ll.d) return null;
+    const D = ll.d[d] || ll.d[v131DayAdd(d, -1)] || ll.d[v131DayAdd(d, 1)];
+    const rec = D && D[String(o.ev)];
+    const snap = rec && rec.c;
+    if (!snap) return null;
+    if (o.mk === 'ml' && Array.isArray(snap.ml)){
+      return o.sd === 'home' ? +snap.ml[0] : o.sd === 'away' ? +snap.ml[1] : null;
+    }
+    if (o.mk === 'spread' && Array.isArray(snap.sp)){
+      if (o.pt != null && isFinite(+o.pt)){
+        const hPt = +snap.sp[0];
+        const wantPt = o.sd === 'home' ? hPt : -hPt;
+        if (Math.abs(wantPt - +o.pt) > 0.25) return null;
+      }
+      return o.sd === 'home' ? +snap.sp[1] : o.sd === 'away' ? +snap.sp[2] : null;
+    }
+    if (o.mk === 'total' && Array.isArray(snap.to)){
+      if (o.pt != null && isFinite(+o.pt) && Math.abs(+snap.to[0] - +o.pt) > 0.25) return null;
+      return o.sd === 'over' ? +snap.to[1] : o.sd === 'under' ? +snap.to[2] : null;
+    }
+  }catch(e){}
+  return null;
+}
+
+async function v215RepairHistory(force){
+  if (V215.repairing) return { busy: true };
+  if (!force && localStorage.getItem(V215_LS_REPAIR) === '1') return { skipped: true };
+  if (typeof mlogOn === 'function' && !mlogOn()) return null;
+  if (!force && (typeof v154Pub !== 'function' || !v154Pub())) return null;
+  if (typeof MLOG === 'undefined' || !MLOG.raw || !MLOG.at) return null;
+
+  V215.repairing = true;
+  const stats = {
+    shardsLoaded: 0, shardsPatched: 0,
+    propsMovedToShadow: 0, propsDemoted: 0,
+    msPropagated: 0, nov27Tagged: 0, totalsTagged: 0,
+    locksBackfilled: 0, potdFixedDays: [], sumsRebuilt: 0
+  };
+  try{
+    const db = mlogFS();
+    const today = mlogDay(Date.now());
+    const startDay = (typeof V131 !== 'undefined' && V131.first) ? V131.first : '20261119';
+
+    // Load all modelLog shards from startDay..today into MLOG.raw & track shard doc per id
+    const qs = await db.collection('modelLog').where('d', '>=', startDay).get();
+    const docMap = new Map(); // docId -> { ref, d, b, r }
+    const patches = new Map(); // docId -> { ref, patch: {} }
+    const markPatch = (docId, ref, id, o) => {
+      if (!patches.has(docId)) patches.set(docId, { ref, patch: {} });
+      patches.get(docId).patch[id] = Object.assign({}, o);
+    };
+
+    qs.forEach(doc => {
+      stats.shardsLoaded++;
+      const x = doc.data();
+      if (!x || !x.r) return;
+      docMap.set(doc.id, { ref: doc.ref, d: x.d, b: x.b, r: x.r });
+      const d = x.d || '';
+      let m = MLOG.raw.get(d);
+      if (!m){ m = new Map(); MLOG.raw.set(d, m); }
+      for (const id in x.r){
+        const o = x.r[id];
+        if (!o) continue;
+        const cur = m.get(id);
+        if (!cur || mlogRank(o) >= mlogRank(cur)) m.set(id, o);
+      }
+    });
+
+    if (typeof v163Rebucket === 'function') v163Rebucket();
+
+    // Ensure propshadow is loaded from worker before merging Nov 25-28 mis-logged Pick props
+    if (typeof v207PsMerge === 'function' && typeof v154Get === 'function'){
+      try{
+        const psRem = await v154Get('propshadow');
+        if (psRem && psRem.r) v207PsMerge(psRem);
+        if (typeof V207 !== 'undefined') V207.gotPs = true;
+      }catch(e){}
+    }
+    const psLog = typeof v207PsLoad === 'function' ? v207PsLoad() : null;
+
+    // Load v207_lines from Firestore if needed to backfill missing lock prices
+    const ll = typeof v207LlLoad === 'function' ? v207LlLoad() : { d: {} };
+    try{
+      const lqs = await db.collection('v207_lines').where('d', '>=', '20261125').get();
+      lqs.forEach(doc => {
+        const x = doc.data();
+        if (x && x.d && x.g) ll.d[x.d] = Object.assign(ll.d[x.d] || {}, x.g);
+      });
+    }catch(e){}
+
+    // Build bet-key index for ms ('coord'/'model') and sibling lock-price lookups
+    const msByBet = new Map();
+    const lkByBet = new Map();
+    for (const [docId, docInfo] of docMap){
+      for (const id in docInfo.r){
+        const o = docInfo.r[id];
+        if (!o || !o.b) continue;
+        const bk = v215BetKey(o);
+        if (o.ms === 'coord' || o.ms === 'model'){
+          if (!msByBet.has(bk) || o.ms === 'coord') msByBet.set(bk, { ms: o.ms, sp: o.sp || '', mp: o.mp, me: o.me, nv: o.nv, pe: o.pe, agr: o.agr });
+        }
+        if ((o.lkd || o.lk) && o.lpr != null && isFinite(+o.lpr) && +o.lpr >= -250){
+          if (!lkByBet.has(bk)) lkByBet.set(bk, +o.lpr);
+        }
+      }
+    }
+
+    // Scan every row in every shard: fix paused props, coord/model tags, and missing lock checks
+    for (const [docId, docInfo] of docMap){
+      const d = docInfo.d || '';
+      for (const id in docInfo.r){
+        const o = docInfo.r[id];
+        if (!o || !o.b) continue;
+        let dirty = false;
+
+        // A) Paused props (>= V215_PAUSE_AT) must never be Picks; move eligible SB picks to propshadow
+        if (v215IsPausedProp(o)){
+          const wasPick = (o.v === 'good' || o.sv === 'good' || o.lv === 'good');
+          if (wasPick && psLog && typeof v210CleanSbRow === 'function' && v210CleanSbRow(id, o)){
+            const pr = o.lpr != null ? +o.lpr : +o.pr;
+            if (isFinite(pr) && pr >= -250){
+              const existing = psLog.r[id];
+              const res = (o.res === 'win' || o.res === 'loss' || o.res === 'push' || o.res === 'void') ? o.res : undefined;
+              const u = res && typeof v207Units === 'function' ? Math.round(v207Units(res, pr) * 1000) / 1000 : undefined;
+              if (!existing || (!existing.res && res)){
+                psLog.r[id] = {
+                  id, ev: String(o.ev || ''), l: o.l || '', t: +o.t || 0, at: +o.at || Date.now(),
+                  pid: o.pid || '', pn: o.pn || '', k: o.k || '', sd: o.sd || '', pt: o.pt != null ? +o.pt : 0,
+                  pr: Math.round(pr), p: o.p != null ? Math.round(+o.p * 1000) / 1000 : null,
+                  ...(res ? { res, act: o.act, u } : {})
+                };
+                stats.propsMovedToShadow++;
+              }
+            }
+          }
+          if (wasPick){
+            if (o.v === 'good') o.v = 'watch';
+            if (o.sv === 'good') o.sv = 'watch';
+            if (o.lv === 'good') o.lv = 'watch';
+            o.ps = 1;
+            dirty = true;
+            stats.propsDemoted++;
+          }
+        }
+
+        // B) Games: propagate ms='coord'/'model' across sibling rows, tag Nov 27 model/coord & Nov 27-28 totals
+        if (o.b === 'games' && o.s === 'sb' && !o.legacyPm && o.bad !== 'v210pm' && o.bad !== 'v200' && o.bad !== 'v189'){
+          const bk = v215BetKey(o);
+          const isPick = (o.sv === 'good' || o.v === 'good');
+          if (isPick && !o.ms){
+            const sib = msByBet.get(bk);
+            if (sib){
+              o.ms = sib.ms;
+              if (sib.sp && !o.sp) o.sp = sib.sp;
+              if (sib.mp != null && o.mp == null) o.mp = sib.mp;
+              if (sib.me != null && o.me == null) o.me = sib.me;
+              if (sib.nv != null && o.nv == null) o.nv = sib.nv;
+              if (sib.pe != null && o.pe == null) o.pe = sib.pe;
+              if (sib.agr) o.agr = 1;
+              dirty = true;
+              stats.msPropagated++;
+            } else if ((+o.t || +o.at || 0) >= V215_V214_AT){
+              // After v214 shipped: tot-s1 runs NBA/NHL/NCAAB totals (v212 never bets totals)
+              if (o.mk === 'total' && (o.l === 'nba' || o.l === 'nhl' || o.l === 'ncaab')){
+                o.ms = 'coord';
+                o.sp = 'total';
+                dirty = true;
+                stats.totalsTagged++;
+              } else if (mlogDay(+o.t || +o.at) === '20261127'){
+                // Nov 27: daily check confirmed 0 old-style games; spreads in NBA/NFL were coord, NCAAB MLs were v212 model
+                if (o.mk === 'spread' && (o.l === 'nba' || o.l === 'nfl')){
+                  o.ms = 'coord';
+                  o.sp = 'spread';
+                  dirty = true;
+                  stats.nov27Tagged++;
+                } else if (o.mk === 'ml' && o.l === 'ncaab'){
+                  o.ms = 'model';
+                  dirty = true;
+                  stats.nov27Tagged++;
+                } else if (o.mk === 'ml' && (o.l === 'nba' || o.l === 'nhl' || o.l === 'nfl')){
+                  o.ms = 'coord';
+                  o.sp = 'ml';
+                  dirty = true;
+                  stats.nov27Tagged++;
+                }
+              }
+            }
+          }
+
+          // C) Backfill missing lock checks on game Picks from real logged pre-game DraftKings prices
+          if (isPick && !o.lk && !o.lkd && o.lpr == null && (+o.t || 0) <= Date.now()){
+            const pd = mlogDay(+o.t || +o.at);
+            const cpr = v215ClosePriceFromLines(ll, pd, o) || (o.cpr != null && isFinite(+o.cpr) ? +o.cpr : null) || lkByBet.get(bk) || null;
+            if (cpr != null && isFinite(cpr) && cpr >= -250){
+              o.lk = 1;
+              o.lkd = 1;
+              o.lpr = Math.round(cpr);
+              o.lv = o.sv || o.v || 'good';
+              o.lmn = 0;
+              o.lat = +o.t || Date.now();
+              dirty = true;
+              stats.locksBackfilled++;
+            }
+          }
+        }
+
+        if (dirty){
+          markPatch(docId, docInfo.ref, id, o);
+          const pd = mlogDay(+o.t || +o.at || 0) || d;
+          let m = MLOG.raw.get(pd);
+          if (!m){ m = new Map(); MLOG.raw.set(pd, m); }
+          m.set(id, o);
+        }
+      }
+    }
+
+    // Persist Firestore modelLog patches
+    for (const [, p] of patches){
+      try{
+        await p.ref.set({ r: p.patch, u: Date.now() }, { merge: true });
+        stats.shardsPatched++;
+      }catch(e){ console.warn('v215 shard patch', e); }
+    }
+
+    // Update UNI & IDB locally so demoted props or tagged games never get overwritten back
+    if (typeof UNI !== 'undefined'){
+      for (const r of UNI.values()){
+        if (r && r.b === 'props' && (+r.t || +r.at || 0) >= V215_PAUSE_AT){
+          if (r.v === 'good'){ r.v = 'watch'; r._v207p = 1; r.wouldGood = 1; }
+          if (r.sv === 'good'){ r.sv = 'watch'; r._v207p = 1; r.wouldGood = 1; }
+          if (r.lk){
+            if (r.lk.v === 'good') r.lk.v = 'watch';
+            if (r.lk.sv === 'good') r.lk.sv = 'watch';
+          }
+        }
+      }
+    }
+
+    // D) Correct POTD history (Nov 22 keep all 8 shown pre-tip, Nov 25-27 explicit empty, Nov 28 strip coord/model)
+    const St = typeof v131Store === 'function' ? v131Store() : null;
+    if (St && St.days){
+      for (const emptyDay of ['20261125', '20261126', '20261127']){
+        St.days[emptyDay] = { games: {}, props: {}, none: 1, at: Date.now() };
+        stats.potdFixedDays.push(emptyDay);
+      }
+      // Clean any coord/model/paused-prop entries on 20261128+
+      const cmAll = v215DayCoordModelKeys(null);
+      for (const d of Object.keys(St.days)){
+        if (d < '20261126') continue;
+        const D = St.days[d];
+        if (!D) continue;
+        if (D.props){
+          for (const k of Object.keys(D.props)){
+            const e = D.props[k];
+            if (e && (+e.st || +e.at || 0) >= V215_PAUSE_AT && !e.drop){
+              e.drop = { at: ((+e.st || +e.at || Date.now()) - 60000), why: 'paused prop excluded (v215)', v: 'watch' };
+              e.rv = Date.now();
+              if (!stats.potdFixedDays.includes(d)) stats.potdFixedDays.push(d);
+            }
+          }
+        }
+        if (D.games){
+          for (const k of Object.keys(D.games)){
+            const e = D.games[k];
+            if (e && cmAll.has('g|' + k) && !e.drop){
+              e.drop = { at: ((+e.st || +e.at || Date.now()) - 60000), why: 'model/coord excluded from POTD (v215)', v: 'watch' };
+              e.rv = Date.now();
+              if (!stats.potdFixedDays.includes(d)) stats.potdFixedDays.push(d);
+            }
+          }
+        }
+      }
+      if (typeof v131StoreSave === 'function') v131StoreSave();
+      if (typeof V132 !== 'undefined') V132.shared = St;
+      if (typeof V153 !== 'undefined' && V153.hist && V153.hist.days){
+        for (const d of ['20261125', '20261126', '20261127']) V153.hist.days[d] = { games: {}, props: {}, none: 1, fin: 1 };
+        for (const d of stats.potdFixedDays){
+          if (d >= '20261128' && St.days[d]) V153.hist.days[d] = Object.assign({}, St.days[d], { fin: 1 });
+        }
+        try{ localStorage.setItem(V153.key, JSON.stringify(V153.hist)); }catch(e){}
+      }
+      if (typeof v132Col === 'function'){
+        const col = v132Col();
+        if (col){
+          for (const emptyDay of ['20261125', '20261126', '20261127']){
+            try{ await col.doc(emptyDay).set({ d: emptyDay, games: {}, props: {}, none: 1, at: Date.now() }); }catch(e){}
+          }
+          for (const fd of stats.potdFixedDays){
+            if (fd >= '20261128' && St.days[fd]){
+              try{ await col.doc(fd).set({ d: fd, games: St.days[fd].games || {}, props: St.days[fd].props || {}, at: Date.now() }, { merge: true }); }catch(e){}
+            }
+          }
+        }
+      }
+      if (typeof v154Put === 'function'){
+        await v154Put('potd', Object.assign({ at: Date.now() }, typeof v154Trim === 'function' ? v154Trim(St) : St));
+      }
+    }
+
+    // Publish updated propshadow immediately
+    if (psLog && typeof v154Put === 'function'){
+      await v154Put('propshadow', { at: Date.now(), v: 215, r: psLog.r });
+    }
+
+    // E) Rebuild MLOG.sums, V145.stat, learners (V131 + props), V214.crec, V212.mrec, days2, rows, and learn
+    if (typeof v163Rebucket === 'function') v163Rebucket();
+    if (typeof V145 !== 'undefined'){ V145.stat = {}; V145.sig = {}; }
+    if (MLOG.sums){
+      for (const [k, s] of [...MLOG.sums]) MLOG.sums.set(k, Object.assign({}, s, { final: false, dd: 0, v215: 0 }));
+    }
+    MLOG.ver++;
+    if (typeof mlogWriteFinalSums === 'function'){
+      for (let i = 0; i < 4; i++) await mlogWriteFinalSums();
+      stats.sumsRebuilt = MLOG.sums ? MLOG.sums.size : 0;
+    }
+    try{
+      for (let i = localStorage.length - 1; i >= 0; i--){
+        const k = localStorage.key(i);
+        if (k && (k.startsWith('bl_v131_rows_') || k === 'bl_v131_fit' || k === 'bl_v163_rows')) localStorage.removeItem(k);
+      }
+      if (typeof V131 !== 'undefined'){
+        V131.rows.clear(); V131.byDay = {}; V131.log = [];
+        V131.seg = { demote: {}, promote: {} }; V131.segLog = [];
+      }
+      if (typeof v131Fit === 'function') v131Fit();
+      if (typeof LEARN !== 'undefined' && LEARN.props){
+        LEARN.props.sportStats = {};
+        if (typeof UNI_LEARN !== 'undefined'){ UNI_LEARN.props = []; UNI_LEARN.at = 0; }
+        if (typeof propsLearnRetune === 'function') await propsLearnRetune({ force: true });
+        if (typeof learnSave === 'function') learnSave();
+      }
+    }catch(e){ console.warn('v215 learn rebuild', e); }
+    if (typeof v214SyncLearner === 'function') v214SyncLearner();
+    if (typeof v212SyncLearner === 'function') v212SyncLearner();
+    if (typeof V154 !== 'undefined' && V154.pubSig){
+      delete V154.pubSig.days2; delete V154.pubSig.rows; delete V154.pubSig.learn; delete V154.pubSig.potd; delete V154.pubSig.propshadow; delete V154.pubSig.audit; delete V154.pubSig.board;
+    }
+    if (typeof V163R !== 'undefined') V163R.rowsPubAt = 0;
+    if (typeof v212PublishMrec === 'function') await v212PublishMrec(true);
+    if (typeof v142Publish === 'function') v142Publish(true);
+    if (typeof v163PublishRows === 'function') v163PublishRows(true);
+    if (typeof v189PublishLearn === 'function') await v189PublishLearn();
+    if (typeof v189PublishAudit === 'function') await v189PublishAudit();
+    if (typeof v142Repaint === 'function') v142Repaint();
+
+    localStorage.setItem(V215_LS_REPAIR, '1');
+    V215.repaired = true;
+    V215.lastRepair = stats;
+    return stats;
+  }catch(e){
+    console.warn('v215 repair', e);
+    return { error: String(e && e.message || e) };
+  }finally{
+    V215.repairing = false;
+  }
+}
+
+window.v215RepairHistory = v215RepairHistory;
+window.v215Status = () => ({
+  build: APP_BUILD,
+  repaired: V215.repaired,
+  caughtLocks: V215.caughtLocks,
+  lastRepair: V215.lastRepair,
+  crec: typeof v214AllRecords === 'function' ? v214AllRecords() : null,
+  mrec: typeof v212ModelRecord === 'function' ? v212ModelRecord() : null
+});
+
+setTimeout(function v215BootRepair(){
+  try{
+    if (localStorage.getItem(V215_LS_REPAIR) === '1') return;
+    if (typeof v154Pub === 'function' && v154Pub() && typeof MLOG !== 'undefined' && MLOG.at > 0){
+      v215RepairHistory(false);
+    } else {
+      setTimeout(v215BootRepair, 15000);
+    }
+  }catch(e){}
+}, 12000);
 </script>
 </body>
 </html>
