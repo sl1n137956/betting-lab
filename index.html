@@ -49828,6 +49828,177 @@ setTimeout(function v215BootRepair(){
     }
   }catch(e){}
 }, 12000);
+/* ===== v216: lighter background work so the site stops overloading and freezing (t447u)
+   Root cause: every device that was not the publisher still ran the games learner's full "download finished games"
+   step on its own: 13 sports x 114 days of ESPN scoreboards plus two ESPN odds/probability calls for every game in
+   the last 100 days (about 12,000 requests in the first ~10 minutes for a new visitor, repeated every 20 hours or
+   whenever the phone cleared its storage). That traffic got the device rate-limited by ESPN, which then also blocked
+   the 30-second board refresh, and the multi-MB history was re-saved into localStorage on the main thread.
+   What changes (look, features and the board are unchanged):
+   1. Only the publisher device (the one that already writes the shared board, lease holder) and manual backtests /
+      manual retunes download the 100-day history. Other devices fetch just the last 2 days of finals for the sports
+      they actually have ungraded snapshots in (needed to grade their own snapshots), and keep 20 days of it.
+   2. A big backtest cache sitting in localStorage moves to IndexedDB once, freeing browser storage.
+   3. The learner tick runs one at a time (a slow tick no longer stacks a second and third copy every 30 seconds).
+   4. Refresh watchdog: if one refresh is stuck for 3 minutes, the loop is released so the board keeps updating.
+   5. The publisher keeps refreshing while its window is hidden or minimized (before, a hidden tab skipped every board
+      refresh, so a minimized VPS window kept re-posting a stale Picks list).
+   6. Self-healing long-lived tabs: if the board has not refreshed for 12 minutes, the publisher's lease renewals keep
+      failing for 10 minutes, or the tab is near its memory limit / has run for 24 hours, the tab reloads itself
+      (publisher keeps its lease through the reload; at most once per 30 minutes; never while typing or saving).
+   7. An update reload can no longer hang forever waiting on a sync that never answers (each wait is capped).
+   ===== */
+APP_BUILD = 216;
+if (typeof V160 !== 'undefined') V160.VER = 216;
+const V216 = window.V216 = {liteRuns: 0, skipped: 0, fullRuns: 0, ltSkipped: 0, unstuck: 0, moved: 0, pruned: 0, busySince: 0};
+function v216IsPub(){ try{ return typeof v154Pub === 'function' && !!v154Pub(); }catch(e){ return false; } }
+
+/* ---------- 1) the 100-day history download only where it is used ---------- */
+const V216_LITE_DAYS = 2, V216_KEEP_DAYS = 20;
+(function(){
+  if (typeof btCollect !== 'function') return;
+  const full = btCollect;
+  btCollect = async function(leagues, days, onProg){
+    const manual = (typeof btState !== 'undefined' && btState && btState.busy) || (typeof RT101 !== 'undefined' && RT101 && RT101.manual);
+    if (manual || v216IsPub()){ V216.fullRuns++; return full.apply(this, arguments); }
+    // not the publisher: only what this device needs to grade its own snapshots (games tipped in the last 2 days)
+    const now = Date.now(), want = new Set();
+    try{ for (const x of SNAPS.values()) if (x && x.y == null && x.t < now - 3 * 3600000 && x.t > now - (V216_LITE_DAYS + 1) * 86400000) want.add(x.l); }catch(e){}
+    const lgs = (leagues || []).filter(l => want.has(l));
+    if (!lgs.length){ V216.skipped++; return; }
+    V216.liteRuns++;
+    const r = await full.call(this, lgs, V216_LITE_DAYS, onProg);
+    v216PruneBT();
+    return r;
+  };
+})();
+function v216PruneBT(){
+  try{
+    if (v216IsPub() || typeof BT === 'undefined' || !BT || !BT.games) return;
+    const cut = Date.now() - V216_KEEP_DAYS * 86400000; let n = 0;
+    for (const id in BT.games) if (BT.games[id].t < cut){ delete BT.games[id]; n++; }
+    for (const k in BT.days) if (BT.days[k] < cut - 86400000) delete BT.days[k];
+    if (n){ V216.pruned += n; btSave(); }
+  }catch(e){ console.warn('v216 prune', e); }
+}
+
+/* ---------- 2) a big backtest cache leaves localStorage (IndexedDB has no 5 MB cap) ---------- */
+function v216MoveBT(){
+  try{
+    if (localStorage.getItem('bl_bt_idb') === '1') return;
+    const raw = localStorage.getItem('bl_bt_v1'); if (!raw || raw.length < 300000) return;
+    if (typeof idbSet !== 'function') return;
+    idbSet('bt', BT).then(() => { localStorage.setItem('bl_bt_idb', '1'); localStorage.removeItem('bl_bt_v1'); V216.moved = raw.length; }).catch(() => {});
+  }catch(e){}
+}
+setTimeout(() => { v216PruneBT(); v216MoveBT(); }, 45000);
+
+/* ---------- 3) one learner tick at a time ---------- */
+(function(){
+  if (typeof learnTick !== 'function') return;
+  const base = learnTick; let inflight = null;
+  learnTick = function(){
+    if (inflight){ V216.ltSkipped++; return inflight; }
+    const p = Promise.resolve().then(() => base.apply(this, arguments));
+    inflight = p.finally(() => { inflight = null; });
+    return inflight;
+  };
+})();
+
+/* ---------- 4) refresh watchdog ---------- */
+setInterval(() => {
+  try{
+    if (!busy){ V216.busySince = 0; return; }
+    if (!V216.busySince){ V216.busySince = Date.now(); return; }
+    if (Date.now() - V216.busySince > 180000){
+      V216.unstuck++; V216.busySince = 0; busy = false; nextAt = Date.now();
+      const b = document.getElementById('btnRefresh'); if (b){ b.disabled = false; b.textContent = '↻ Refresh now'; }
+      console.warn('v216: refresh was stuck for 3 min, released');
+    }
+  }catch(e){}
+}, 10000);
+
+/* ---------- 5) a hidden publisher still refreshes ---------- */
+function v216Pinned(){ try{ return typeof v168Pinned === 'function' && v168Pinned(); }catch(e){ return false; } }
+(function(){
+  if (typeof refreshIfDue !== 'function') return;
+  const base = refreshIfDue;
+  refreshIfDue = function(){
+    if (document.hidden && (v216Pinned() || v216IsPub())){
+      if (!nextAt || busy) return false;
+      if (Date.now() >= nextAt){ refresh(); return true; }
+      return false;
+    }
+    return base.apply(this, arguments);
+  };
+})();
+
+/* ---------- 6) self-healing long-lived tabs ---------- */
+const V216_WD_KEY = 'bl_v216_wd', V216_BOOT = Date.now();
+(function(){ try{ V216.lastReload = JSON.parse(localStorage.getItem(V216_WD_KEY) || 'null'); }catch(e){} })();
+function v216Idle(){ try{ return Date.now() - ((typeof UPD !== 'undefined' && UPD.lastInput) || 0) > 3 * 60000; }catch(e){ return true; } }
+function v216Saving(){ try{ return typeof v179Busy === 'function' && v179Busy(); }catch(e){ return false; } }
+function v216Reload(why){
+  try{
+    const last = V216.lastReload, now = Date.now();
+    if (last && now - (+last.at || 0) < 30 * 60000) return false;
+    const typing = document.activeElement && /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName);
+    if (typing || v216Saving() || (typeof V179 !== 'undefined' && V179.reloading)) return false;
+    V216.lastReload = {at: now, why, build: APP_BUILD, upMin: Math.round((now - V216_BOOT) / 60000)};
+    localStorage.setItem(V216_WD_KEY, JSON.stringify(V216.lastReload));
+    try{ sessionStorage.setItem('bl_v179_after', String(now)); }catch(e){}            // renew the lease right after the reload
+    try{ if (typeof V154 !== 'undefined') V154.leader = false; }catch(e){}            // keep the lease (no release on pagehide)
+    console.warn('v216: reloading this tab:', why);
+    location.reload(); return true;
+  }catch(e){ return false; }
+}
+function v216Health(){
+  try{
+    const now = Date.now(), up = now - V216_BOOT, online = navigator.onLine !== false;
+    const pubTab = v216Pinned() || v216IsPub();
+    const visible = document.visibilityState === 'visible';
+    // a) the board stopped refreshing
+    const lastOk = (typeof lastUpdated !== 'undefined' && lastUpdated) ? lastUpdated.getTime() : 0;
+    const stale = up > 12 * 60000 && now - Math.max(lastOk, V216_BOOT) > 12 * 60000;
+    const backoff = typeof feedBackoffActive === 'function' && feedBackoffActive();
+    if (stale && online && !backoff){
+      if (pubTab) return v216Reload('board not refreshed for 12+ min');
+      if (visible && v216Idle()) return v216Reload('board not refreshed for 12+ min');
+    }
+    // b) the always-on publisher cannot renew its lease
+    if (v216Pinned() && online && typeof V154 !== 'undefined' && typeof v154Admin === 'function' && v154Admin()){
+      const okAt = Math.max(+V154.leaseOkAt || 0, V216_BOOT);
+      if (up > 10 * 60000 && now - okAt > 10 * 60000) return v216Reload('lease renewals failing for 10+ min: ' + (V154.leaseErr || '?'));
+    }
+    // c) memory / uptime hygiene for long-lived tabs (only when nobody is using it)
+    const m = performance && performance.memory;
+    if (m && m.jsHeapSizeLimit && m.usedJSHeapSize > 0.75 * m.jsHeapSizeLimit && (pubTab || v216Idle())) return v216Reload('memory high: ' + Math.round(m.usedJSHeapSize / 1048576) + ' MB');
+    if (up > 24 * 3600000 && (pubTab ? v216Idle() || document.hidden : (document.hidden || v216Idle()))) return v216Reload('tab open 24h');
+  }catch(e){}
+  return false;
+}
+setInterval(v216Health, 30000);
+
+/* ---------- 7) update reloads cannot hang on a sync that never answers ---------- */
+(function(){
+  if (typeof v179Reload !== 'function') return;
+  const cap = (p, ms) => Promise.race([Promise.resolve(p).catch(()=>{}), new Promise(r => setTimeout(r, ms))]);
+  v179Reload = async function(target){
+    if (V179.reloading) return; V179.reloading = true;
+    try{ if (typeof sync2Flush === 'function') await cap(sync2Flush(), 15000); }catch(e){}
+    try{ if (typeof mlogPush === 'function' && mlogOn()) await cap(mlogPush(), 15000); }catch(e){}
+    try{ if (typeof ushPush === 'function' && mlogOn()) await cap(ushPush(true), 15000); }catch(e){}
+    try{ if (typeof MLOG !== 'undefined' && MLOG.at && typeof v145Save === 'function') await cap(v145Save(true), 15000); }catch(e){}
+    for (let i = 0; i < 20 && v179Busy(); i++) await new Promise(res => setTimeout(res, 1500));
+    try{ const reg = navigator.serviceWorker && await cap(navigator.serviceWorker.getRegistration(), 4000);
+      if (reg) await cap(reg.update(), 4000); }catch(e){}
+    const r = v179Rec(); v179SetRec({target, tries: (r.target === target ? (r.tries || 0) : 0) + 1, at: Date.now(), from: APP_BUILD});
+    try{ sessionStorage.setItem(V179.AFTER, String(Date.now())); }catch(e){}
+    try{ if (typeof V154 !== 'undefined') V154.leader = false; }catch(e){}
+    location.reload();
+  };
+})();
+window.v216Status = () => Object.assign({build: APP_BUILD, publisher: v216IsPub(), pinned: v216Pinned(), upMin: Math.round((Date.now() - V216_BOOT) / 60000), bt: (typeof BT !== 'undefined' && BT && BT.games) ? Object.keys(BT.games).length : null}, V216);
 </script>
 </body>
 </html>
