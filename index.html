@@ -50115,6 +50115,42 @@ const V217 = window.V217 = {
     window.v131Fit = v131Fit;
   }
 
+  // Keep propshadow merged into board.cr.props on publisher and fetched on viewers if board.cr.props is 0-0
+  if (typeof v207Tick === 'function'){
+    const baseV207Tick = v207Tick;
+    v207Tick = async function(){
+      const prevN = typeof v207PsStats === 'function' ? (v207PsStats().n || 0) : 0;
+      const r = await baseV207Tick.apply(this, arguments);
+      try{
+        const curN = typeof v207PsStats === 'function' ? (v207PsStats().n || 0) : 0;
+        if (curN > prevN && typeof V154 !== 'undefined' && V154.pubSig) delete V154.pubSig.board;
+      }catch(e){}
+      return r;
+    };
+    window.v207Tick = v207Tick;
+  }
+
+  if (typeof v214FetchCrec === 'function'){
+    const baseFetchCrec = v214FetchCrec;
+    v214FetchCrec = async function(force){
+      const r = await baseFetchCrec.apply(this, arguments);
+      try{
+        if (typeof v154Pub === 'function' && v154Pub()) return r;
+        const pStat = typeof v207PsStats === 'function' ? v207PsStats() : null;
+        const crP = r && r.recs && r.recs.props;
+        if ((!pStat || !pStat.n) && (!crP || !crP.n) && typeof v154Get === 'function'){
+          const ps = await v154Get('propshadow').catch(() => null);
+          if (ps && ps.r && typeof v207PsMerge === 'function'){
+            v207PsMerge(ps);
+            if (typeof v202UpdateRecordsDOM === 'function') v202UpdateRecordsDOM();
+          }
+        }
+      }catch(e){}
+      return r;
+    };
+    window.v214FetchCrec = v214FetchCrec;
+  }
+
   // Extend v189PublishLearn so /p/learn carries full learner counts matching Results
   if (typeof v189PublishLearn === 'function'){
     const basePubLearn = v189PublishLearn;
@@ -50714,6 +50750,14 @@ async function v217RepairHistory(force){
         stats.shardsPatched++;
       }catch(e){ console.warn('v217 shard patch', e); }
     }
+
+    // Ensure V207_PS is loaded from /p/propshadow before rebuilding board/learn
+    try{
+      if (typeof V207 !== 'undefined' && !V207.gotPs && typeof v154Get === 'function' && typeof v207PsMerge === 'function'){
+        const psRem = await v154Get('propshadow').catch(() => null);
+        if (psRem && psRem.r){ v207PsMerge(psRem); V207.gotPs = true; }
+      }
+    }catch(e){}
 
     // C) Rebuild MLOG.sums, V145.stat, V131/V149, props/model/coord learners, days2, rows, learn, meta, paperlog
     if (typeof v163Rebucket === 'function') v163Rebucket();
