@@ -50850,6 +50850,43 @@ setTimeout(function v217BootRepair(){
     }
   }catch(e){}
 }, 10000);
+/* ===== v218: the app stops locking itself out of ESPN when a phone or PC takes over publishing (t448u)
+   Cause: when the always-on VPS publisher is offline, an admin phone/PC takes the publisher slot. v216 let any publisher
+   run the full 100-day history download (13 sports x 114 days of scoreboards + odds for every game), so the moment
+   that device became publisher it fired ~1,000 ESPN requests in 90 s and thousands more after. ESPN then refused the
+   device (CORS errors), and the board refresh failed with it: "Loading games…", no picks.
+   Fix:
+   1. The full history download and the season box-score download run only on the pinned always-on publisher
+      (the VPS, "Always-on publisher" toggle). A phone/PC standing in as publisher keeps publishing the board, locks
+      and records, but uses the light 2-day finals fetch like every other device.
+   2. On the VPS, the full download is paced (2 at a time instead of 4) so the VPS doesn't get refused either.
+   ===== */
+APP_BUILD = 218;
+if (typeof V160 !== 'undefined') V160.VER = 218;
+const V218 = window.V218 = {v204Skipped: 0, pacedRuns: 0};
+function v218Pinned(){ try{ return typeof v168Pinned === 'function' && v168Pinned(); }catch(e){ return false; } }
+/* 1) "publisher" for heavy history work = pinned VPS publisher only (v216 wrappers call v216IsPub by name) */
+if (typeof v216IsPub === 'function'){
+  v216IsPub = function(){ try{ return v218Pinned() && typeof v154Pub === 'function' && !!v154Pub(); }catch(e){ return false; } };
+}
+if (typeof v204HistRefresh === 'function'){
+  const base204 = v204HistRefresh;
+  v204HistRefresh = async function(){
+    if (!v218Pinned()){ V218.v204Skipped++; return (typeof V204 !== 'undefined' && V204.ready) || false; }
+    return base204.apply(this, arguments);
+  };
+}
+/* 2) pace the full download on the VPS */
+if (typeof btCollect === 'function'){
+  const base = btCollect;
+  btCollect = async function(){
+    const full = v218Pinned() && !(typeof btState !== 'undefined' && btState && btState.busy);
+    if (!full || typeof BG_FETCH === 'undefined') return base.apply(this, arguments);
+    const was = BG_FETCH.max; BG_FETCH.max = Math.min(was, 2); V218.pacedRuns++;
+    try{ return await base.apply(this, arguments); } finally { BG_FETCH.max = was; }
+  };
+}
+window.v218Status = () => Object.assign({build: APP_BUILD, pinned: v218Pinned()}, V218, window.v216Status ? {v216: v216Status()} : {});
 </script>
 </body>
 </html>
