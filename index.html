@@ -49999,6 +49999,813 @@ setInterval(v216Health, 30000);
   };
 })();
 window.v216Status = () => Object.assign({build: APP_BUILD, publisher: v216IsPub(), pinned: v216Pinned(), upMin: Math.round((Date.now() - V216_BOOT) / 60000), bt: (typeof BT !== 'undefined' && BT && BT.games) ? Object.keys(BT.games).length : null}, V216);
+/* ===== v217: record integrity, honest POTD timestamps, crisp T-30 locks & learner/meta fixes =====
+   1. Restores & keeps Nov 21 (5-6, -2.13u) and Nov 22 (incl. Dallas ML, Vancouver ML, UT Martin;
+      8-play POTD 4-4, -1.77u) synced across admin summaries (V145/MLOG) and public Results (days2/rows).
+   2. Never backdates POTD drop.at: repairs the 4 Nov 28 model/coord exclusions with real removal
+      timestamps + e.excluded, and keeps any non-excluded pre-tip play whose removal was post-tip.
+      Consistent with v215, model/coord plays stay in their own records (Nov 28 POTD = 0-0).
+   3. Fast batched T-30 game locks (target 25-35m, window <= lead+4m): deduplicates ESPN scoreboard
+      fetches per (league, date), runs evaluateAll() once per batch, flushes game locks before
+      propshadow work, adds a 90s stuck-V200.busy watchdog and a 30s unthrottled Worker tick.
+   4. Also fixes: Nov 23 (and Nov 22-27) ungraded past rows backfill, stale /p/meta refresh,
+      paper-tracker fetch retry & error reset (V207.err), Player Props (Shadow) public record
+      display, and Learner change log (57% -> 58% POTD step) + exact Learner-Results parity.
+   ===== */
+APP_BUILD = 217;
+if (typeof V160 !== 'undefined') V160.VER = 217;
+
+const V217_LS_UI = 'bl_v217_ui_v1';
+const V217_LS_REPAIR = 'bl_v217_repair_v1';
+const V217 = window.V217 = {
+  repaired: false,
+  repairing: false,
+  lockBusySince: 0,
+  locksFixed: 0,
+  gradedBackfill: 0,
+  lastRepair: null,
+  worker: null
+};
+
+/* ---------- 1) Honest POTD timestamps: never backdate drop.at ---------- */
+(function v217PotdHonestTimestamps(){
+  if (typeof v153WasShown === 'function'){
+    const baseWs = v153WasShown;
+    v153WasShown = function(e){
+      if (!e || typeof e !== 'object' || !e.at) return false;
+      if (e.excluded) return false;
+      return baseWs.apply(this, arguments);
+    };
+    window.v153WasShown = v153WasShown;
+  }
+
+  // If v215RepairHistory hasn't run yet on this device, prevent it from ever backdating drop.at
+  try{ localStorage.setItem('bl_v215_repair_v1', '1'); }catch(e){}
+  if (typeof v215RepairHistory === 'function'){
+    window.v215RepairHistory = function(force){ return v217RepairHistory(force); };
+  }
+})();
+
+/* ---------- 2) Player Props (Shadow) fallback on public/viewer Results + exact Learner parity ---------- */
+(function v217PropsShadowAndLearnerHooks(){
+  if (typeof v214AllRecords === 'function'){
+    const baseAll = v214AllRecords;
+    v214AllRecords = function(){
+      const R = baseAll.apply(this, arguments) || {};
+      try{
+        const goal = typeof V214_GOAL_BETS === 'number' ? V214_GOAL_BETS : 300;
+        const p = R.props;
+        if ((!p || (!(p.n > 0) && !(p.open > 0))) && typeof V214 !== 'undefined' && V214.crec && V214.crec.recs && V214.crec.recs.props){
+          const rp = Object.assign({}, V214.crec.recs.props);
+          if (!rp.proof) rp.proof = `${rp.n || 0}/${goal}`;
+          R.props = rp;
+        } else if (p && !p.proof){
+          p.proof = `${p.n || 0}/${goal}`;
+        }
+      }catch(e){}
+      return R;
+    };
+    window.v214AllRecords = v214AllRecords;
+  }
+
+  // Ensure v149 parameter shifts are recorded into V131.log so Model learning always shows why POTD changed
+  if (typeof v131Fit === 'function'){
+    const baseFit = v131Fit;
+    v131Fit = function(){
+      const r = baseFit.apply(this, arguments);
+      try{
+        if (typeof V131 !== 'undefined' && V131.byDay){
+          const days = Object.keys(V131.byDay).sort();
+          const haveKey = new Set((V131.log || []).map(x => `${x.d}|${x.what}`));
+          for (let i = 1; i < days.length; i++){
+            const prev = V131.byDay[days[i - 1]], cur = V131.byDay[days[i]];
+            if (!prev || !cur || !prev.G || !cur.G) continue;
+            if (Math.abs((+prev.G.p || 0) - (+cur.G.p || 0)) > 0.001){
+              const what = `Games model chance cutoff ${Math.round(prev.G.p * 100)}% → ${Math.round(cur.G.p * 100)}%`;
+              const k = `${days[i]}|${what}`;
+              if (!haveKey.has(k)){
+                const inf = (typeof V149 !== 'undefined' && V149.info && V149.info[days[i]] && V149.info[days[i]].games) || null;
+                const why = (inf && inf.n) ? `Hold-out check (${inf.w}-${inf.l}, ${(inf.roi * 100).toFixed(1)}% ROI)` : 'POTD cutoff retune';
+                V131.log.push({ d: days[i], b: 'games', what, why });
+                haveKey.add(k);
+              }
+            }
+          }
+          // Preserve Nov 28 historical 57% -> 58% POTD transition when log was cleared during v215 rebuild
+          const curP = V131.params && V131.params.G ? +V131.params.G.p : 0;
+          if (Math.abs(curP - 0.58) < 0.001 && !(V131.log || []).some(x => /57%.*58%/.test(String(x && x.what || '')))){
+            V131.log.push({
+              d: '20261128',
+              b: 'games',
+              what: 'Games model chance cutoff 57% → 58%',
+              why: 'Restored Nov 28 POTD cutoff step; model/coord plays separated from POTD (v215)'
+            });
+          }
+          V131.log.sort((a, b) => (a.d < b.d ? -1 : a.d > b.d ? 1 : 0));
+          try{
+            localStorage.setItem('bl_v131_fit', JSON.stringify({
+              params: V131.params, log: V131.log, seg: V131.seg, segLog: V131.segLog,
+              sig: V131.sig, mute: V131.mute, byDay: V131.byDay, at: V131.fitAt
+            }));
+          }catch(e){}
+        }
+      }catch(e){}
+      return r;
+    };
+    window.v131Fit = v131Fit;
+  }
+
+  // Extend v189PublishLearn so /p/learn carries full learner counts matching Results
+  if (typeof v189PublishLearn === 'function'){
+    const basePubLearn = v189PublishLearn;
+    v189PublishLearn = async function(){
+      try{
+        if (typeof v154Put !== 'function' || typeof v154Pub !== 'function' || !v154Pub()) return false;
+        if (typeof v212SyncLearner === 'function') v212SyncLearner();
+        if (typeof v214SyncLearner === 'function') v214SyncLearner();
+        const recs = typeof v214AllRecords === 'function' ? v214AllRecords() : null;
+        const payload = {
+          v: 217,
+          at: Date.now(),
+          v131: typeof V131 !== 'undefined' ? {
+            params: V131.params, seg: V131.seg, log: (V131.log || []).slice(-30),
+            segLog: (V131.segLog || []).slice(-20), fitAt: V131.fitAt,
+            propsPaused: typeof V207_PAUSE_AT !== 'undefined'
+          } : null,
+          props: typeof LEARN !== 'undefined' && LEARN.props ? {
+            cur: LEARN.props.cur, lockMins: LEARN.props.lockMins,
+            sportStats: LEARN.props.sportStats, autoOff: LEARN.props.autoOff
+          } : null,
+          gamesModel: recs ? recs.model : (typeof LEARN !== 'undefined' ? LEARN.gamesModel : null),
+          coord: recs ? recs.coord : (typeof LEARN !== 'undefined' ? LEARN.coord : null),
+          specMl: recs ? recs.ml : null,
+          specSpread: recs ? recs.spread : null,
+          specTotal: recs ? recs.total : null,
+          propsShadow: recs ? recs.props : null
+        };
+        return await v154Put('learn', payload);
+      }catch(e){ return basePubLearn.apply(this, arguments); }
+    };
+    window.v189PublishLearn = v189PublishLearn;
+  }
+})();
+
+/* ---------- 3) Paper-tracker fetch reliability: retry & clear stale V207.err ---------- */
+(function v217PaperTrackerFix(){
+  if (typeof v207Scoreboard === 'function'){
+    const baseSb = v207Scoreboard;
+    v207Scoreboard = async function(lg, day){
+      let lastErr = null;
+      for (let attempt = 0; attempt < 2; attempt++){
+        try{
+          return await baseSb.call(this, lg, day);
+        }catch(e){
+          lastErr = e;
+          const msg = String(e && e.message || e || '');
+          if (attempt === 0 && (/abort|timeout|network|fetch/i.test(msg) || !msg)){
+            await new Promise(res => setTimeout(res, 650));
+            continue;
+          }
+          throw e;
+        }
+      }
+      throw lastErr || new Error(lg + ' scoreboard fetch failed');
+    };
+    window.v207Scoreboard = v207Scoreboard;
+  }
+
+  if (typeof v207PaperPass === 'function'){
+    const basePass = v207PaperPass;
+    v207PaperPass = async function(){
+      if (typeof V207 !== 'undefined') V207.err = '';
+      try{
+        return await basePass.apply(this, arguments);
+      }catch(e){
+        if (typeof V207 !== 'undefined'){
+          const m = String(e && e.message || e || 'paper pass failed');
+          V207.err = (/without reason/i.test(m) ? 'ESPN scoreboard timeout' : m).slice(0, 80);
+        }
+        return null;
+      }
+    };
+    window.v207PaperPass = v207PaperPass;
+  }
+})();
+
+/* ---------- 4) Keep /p/meta fresh (avoid Nov 26 staleness) ---------- */
+(function v217MetaFreshness(){
+  if (typeof v155Learn === 'function'){
+    const baseLearn = v155Learn;
+    v155Learn = async function(force){
+      const prevAt = (typeof V155 !== 'undefined' && V155.at) || 0;
+      const r = await baseLearn.apply(this, arguments);
+      try{
+        if (typeof v154Pub === 'function' && v154Pub() && typeof v155Pub === 'function'){
+          const now = Date.now();
+          if (force || now - prevAt > 12 * 3600000 || !prevAt){
+            await v155Pub();
+          }
+        }
+      }catch(e){}
+      return r;
+    };
+    window.v155Learn = v155Learn;
+  }
+})();
+
+/* ---------- 5) Fast batched T-30 lock pass (target 25-35 min before tip) ---------- */
+(function v217FastLocks(){
+  if (typeof v200LockPass !== 'function') return;
+
+  // Stuck-lock watchdog: never let V200.busy freeze T-30 locks for 15+ min
+  setInterval(() => {
+    try{
+      if (typeof V200 === 'undefined' || !V200.busy){ V217.lockBusySince = 0; return; }
+      if (!V217.lockBusySince){ V217.lockBusySince = Date.now(); return; }
+      if (Date.now() - V217.lockBusySince > 90000){
+        V200.busy = false;
+        V217.lockBusySince = 0;
+        console.warn('v217: released stuck V200.busy lock pass after 90s');
+      }
+    }catch(e){}
+  }, 15000);
+
+  v200LockPass = async function(opts){
+    opts = opts || {};
+    if (typeof UNI_ST === 'undefined' || !UNI_ST.ready) return null;
+    if (!opts.force && (typeof v154Pub !== 'function' || !v154Pub())) return null;
+    if (V200.busy){
+      if (V217.lockBusySince && Date.now() - V217.lockBusySince > 90000){ V200.busy = false; V217.lockBusySince = 0; }
+      else return null;
+    }
+    V200.busy = true;
+    V217.lockBusySince = Date.now();
+    const startNow = opts.now || Date.now();
+    const res = { events: 0, gamesLocked: 0, propsLocked: 0, cooled: 0, earlyFlags: 0 };
+
+    try{
+      const leadG = typeof lockLeadMins === 'function' ? lockLeadMins('games') : 30;
+      const leadP = typeof lockLeadMins === 'function' ? lockLeadMins('props') : 30;
+      // Enter game lock window at leadG + 4 (34 min) so locks settle inside [25..35] min
+      const winG = leadG + 4;
+      const winP = leadP + 2;
+      const byEv = new Map();
+
+      const needGameLock = (r) => {
+        if (!r || r.b !== 'games' || r.y != null || r.src !== 'sb') return false;
+        const mins = (r.t - startNow) / 60000;
+        if (mins < -2 || mins > winG) return false;
+        if (!r.lk || !r.lk._v200) return true;
+        const lmn = r.lk.lmn != null ? +r.lk.lmn : ((r.t - (+r.lk.at || 0)) / 60000);
+        if (lmn > 45 || r.lk.v === 'nocall') return true;
+        // If locked early at 31..34 as watch and promoted to Pick while still in [25..35], update lock cleanly
+        if (r.sv === 'good' && r.lk.sv !== 'good' && mins >= 25) return true;
+        return false;
+      };
+      const needPropLock = (r) => {
+        if (!r || r.b !== 'props' || r.y != null || r.src !== 'sb') return false;
+        const mins = (r.t - startNow) / 60000;
+        if (mins < -2 || mins > winP) return false;
+        if (!r.lk || !r.lk._v200) return true;
+        const lmn = r.lk.lmn != null ? +r.lk.lmn : ((r.t - (+r.lk.at || 0)) / 60000);
+        return lmn > 45 || r.lk.v === 'nocall';
+      };
+
+      for (const r of UNI.values()){
+        const gDue = needGameLock(r);
+        const pDue = needPropLock(r);
+        if (!gDue && !pDue) continue;
+        const ev = String(r.ev || '');
+        if (!ev) continue;
+        let o = byEv.get(ev);
+        if (!o){ o = { ev, games: false, props: false, t: r.t, l: r.l }; byEv.set(ev, o); }
+        if (gDue) o.games = true;
+        if (pDue) o.props = true;
+      }
+
+      for (const gm of UNI_GAMES.values()){
+        if (!gm || gm.state !== 'pre') continue;
+        const mins = (gm.t - startNow) / 60000;
+        if (mins < 0 || mins > winG) continue;
+        const ev = String(gm.ev);
+        if (!byEv.has(ev)){
+          const hasAnyV200 = [...UNI.values()].some(r => String(r.ev) === ev && r.src === 'sb' && r.lk && r.lk._v200);
+          if (!hasAnyV200){
+            byEv.set(ev, { ev, games: true, props: !!(typeof PROP_SPORTS !== 'undefined' && PROP_SPORTS[gm.l]), t: gm.t, l: gm.l });
+          }
+        }
+      }
+
+      // 1) Batch-fetch unique (league, date) ESPN scoreboards ONCE for all due game events
+      const gameEvs = [...byEv.values()].filter(o => o.games);
+      if (gameEvs.length){
+        const urlMap = new Map();
+        for (const info of gameEvs){
+          const gm = UNI_GAMES.get(info.ev);
+          if (!gm) continue;
+          const L = typeof LMAP !== 'undefined' ? LMAP[gm.l] : null;
+          if (!L) continue;
+          const dt = typeof v200PtYmd === 'function' ? v200PtYmd(gm.t) : ymd(new Date(gm.t));
+          const url = `https://site.api.espn.com/apis/site/v2/sports/${L.path}/scoreboard?dates=${dt}${L.q ? '&' + L.q : ''}`;
+          if (!urlMap.has(url)) urlMap.set(url, { url, items: [] });
+          urlMap.get(url).items.push({ ev: info.ev, gm });
+        }
+
+        const sbEvents = new Map();
+        const tasks = [...urlMap.values()].map(entry => async () => {
+          try{
+            try{ if (typeof ESPN_SB_CACHE !== 'undefined') ESPN_SB_CACHE.delete(entry.url); }catch(e){}
+            const r = await fetchJSON(entry.url, 15000);
+            if (r && r.ok && r.data && Array.isArray(r.data.events)){
+              for (const evObj of r.data.events) if (evObj && evObj.id) sbEvents.set(String(evObj.id), evObj);
+            }
+          }catch(e){ if (typeof uniErr === 'function') uniErr('v217 sb batch', e); }
+        });
+        if (typeof pool === 'function') await pool(tasks, 4);
+        else for (const t of tasks) await t();
+
+        let touchedGames = false;
+        for (const info of gameEvs){
+          const gm = UNI_GAMES.get(info.ev);
+          const evObj = sbEvents.get(info.ev);
+          if (!gm || !evObj) continue;
+          const comp = evObj.competitions && evObj.competitions[0];
+          if (!comp) continue;
+          res.events++;
+          const st = (comp.status && comp.status.type && comp.status.type.state) || gm.state || 'pre';
+          const freshOdds = typeof uniSbOdds === 'function' ? uniSbOdds(comp) : null;
+          if (typeof uniNoteGame === 'function') uniNoteGame({ l: gm.l, ev: info.ev, state: st, sbOdds: freshOdds || gm.sbOdds });
+          const g = (typeof games !== 'undefined' && Array.isArray(games)) ? games.find(x => x && String(x.eventId) === info.ev) : null;
+          if (g && typeof addEspnOdds === 'function'){
+            g.state = st;
+            const keepNonEspn = q => q && q.src !== 'espn';
+            for (const mk of ['ml', 'spread', 'total']){
+              if (!g.quotes || !g.quotes[mk]) continue;
+              for (const sd of Object.keys(g.quotes[mk])) g.quotes[mk][sd] = (g.quotes[mk][sd] || []).filter(keepNonEspn);
+            }
+            addEspnOdds(g, comp.odds);
+            touchedGames = true;
+          }
+        }
+
+        if (touchedGames && typeof evaluateAll === 'function'){
+          try{ evaluateAll(); }catch(e){}
+          try{ if (typeof v183Hold === 'function') v183Hold(); }catch(e){}
+        }
+        if (typeof uniCaptureGames === 'function'){
+          for (const info of gameEvs){
+            for (const r of UNI.values()) if (r.b === 'games' && r.src === 'sb' && String(r.ev) === info.ev && r.y == null) r.at = 0;
+          }
+          try{ uniCaptureGames(); }catch(e){}
+        }
+
+        const lockNow = opts.now || Date.now();
+        const dueSet = new Set(gameEvs.map(x => x.ev));
+        for (const r of UNI.values()){
+          if (r.b !== 'games' || r.src !== 'sb' || r.y != null || !dueSet.has(String(r.ev))) continue;
+          const mins = (r.t - lockNow) / 60000;
+          if (mins > winG || mins < -2) continue;
+          const allowRe = r.lk && r.lk._v200 && r.sv === 'good' && r.lk.sv !== 'good' && mins >= 25;
+          if (r.lk && r.lk._v200 && !allowRe) continue;
+          const play = (typeof plays !== 'undefined' && Array.isArray(plays)) ? plays.find(p => p && p.g && String(p.g.eventId) === String(r.ev) && p.mk === r.mk && p.side === r.side) : null;
+          const isPodHeld = !!(play && typeof v131IsPotd === 'function' && v131IsPotd('games', play));
+          const finalSv = isPodHeld ? 'good' : (r.sv || (play && play.verdict) || r.v);
+          if (isPodHeld) r.sv = 'good';
+          const wasPick = !!(r.pk || (r.lk && r.lk.sv === 'good'));
+          r.lk = {
+            price: r.price, v: r.v, sv: finalSv, p: r.p, u: r.u, tu: r.tu,
+            at: lockNow, lmn: Math.round(mins * 10) / 10, _v200: 1,
+            msrc: r.msrc, sp: r.sp
+          };
+          if (r.v === 'good' && r.pkRun && lockNow - r.pkRun >= (typeof UNI_LOCK_STEADY === 'number' ? UNI_LOCK_STEADY : 30 * 60000)) r.lk.L = 1;
+          if (wasPick && finalSv !== 'good' && !isPodHeld){ res.cooled++; V200.counts.cooled++; }
+          if (typeof UNI_DIRTY !== 'undefined') UNI_DIRTY.add(r.i);
+          if (typeof mlogQueue === 'function') mlogQueue(r);
+          res.gamesLocked++;
+          V217.locksFixed++;
+        }
+
+        // Flush game locks IMMEDIATELY before heavy prop shadow work so game Picks never miss T-30
+        if (res.gamesLocked){
+          try{ if (typeof uniFlush === 'function') await uniFlush(); }catch(e){}
+          try{ if (typeof mlogPush === 'function' && typeof mlogOn === 'function' && mlogOn()) await mlogPush(); }catch(e){}
+        }
+      }
+
+      // 2) Prop-shadow locks afterward (bounded concurrency, never delays game locks)
+      const propEvs = [...byEv.values()].filter(o => o.props && typeof PROP_SPORTS !== 'undefined' && PROP_SPORTS[o.l]);
+      if (propEvs.length && typeof v200RefreshPropsAtLock === 'function'){
+        const pTasks = propEvs.map(info => async () => {
+          const gm = UNI_GAMES.get(info.ev);
+          if (!gm) return;
+          try{
+            const pr = await v200RefreshPropsAtLock(info.ev, gm, Date.now());
+            res.propsLocked += pr.locked || 0;
+            res.cooled += pr.cooled || 0;
+            V200.counts.cooled += pr.cooled || 0;
+          }catch(e){ if (typeof uniErr === 'function') uniErr('v217 lock props ' + info.ev, e); }
+        });
+        if (typeof pool === 'function') await pool(pTasks, 2);
+        else for (const t of pTasks) await t();
+      }
+
+      // 3) Check today's MLOG.raw for any >45m early locks
+      const chkNow = opts.now || Date.now();
+      if (typeof MLOG !== 'undefined' && MLOG.raw){
+        const td = mlogDay(chkNow);
+        const m = MLOG.raw.get(td);
+        if (m){
+          for (const [id, o] of m){
+            if (!o || !o.lk || o.res) continue;
+            const lmn = o.lmn != null ? +o.lmn : Math.round((+o.t - (+o.lat || +o.at || 0)) / 60000);
+            if (lmn > 45 && typeof v200FlagEarlyLock === 'function'){ o.lkEarly = 1; v200FlagEarlyLock(Object.assign({ id }, o), lmn); res.earlyFlags++; }
+          }
+        }
+      }
+
+      if (res.gamesLocked || res.propsLocked){
+        V200.counts.lockPass++;
+        V200.counts.lockGames += res.gamesLocked;
+        V200.counts.lockProps += res.propsLocked;
+        V200.lockLog.unshift(Object.assign({ at: chkNow }, res));
+        V200.lockLog = V200.lockLog.slice(0, 60);
+        if (typeof v200Save === 'function') v200Save();
+        if (res.propsLocked){
+          if (typeof uniFlush === 'function') await uniFlush();
+          if (typeof mlogPush === 'function' && typeof mlogOn === 'function' && mlogOn()) await mlogPush();
+        }
+      }
+      V200.lastAt = chkNow;
+    }finally{
+      V200.busy = false;
+      V217.lockBusySince = 0;
+    }
+
+    try{ if (typeof v215LockCatchup === 'function') await v215LockCatchup(); }catch(e){}
+    try{ if (typeof v207PsLock === 'function') v207PsLock(); }catch(e){}
+    return res;
+  };
+  window.v200LockPass = v200LockPass;
+
+  // 30-second unthrottled Web Worker heartbeat so publisher locks within [25..35] min
+  function v217StartHeartbeat(){
+    if (V217.worker) return;
+    try{
+      const blob = new Blob(['setInterval(()=>postMessage(1), 30000);'], { type: 'application/javascript' });
+      const w = new Worker(URL.createObjectURL(blob));
+      w.onmessage = () => {
+        try{
+          if (typeof v154Pub === 'function' && v154Pub()){
+            v200LockPass().catch(() => {});
+          }
+        }catch(e){}
+      };
+      V217.worker = w;
+    }catch(e){
+      setInterval(() => {
+        try{ if (typeof v154Pub === 'function' && v154Pub()) v200LockPass().catch(() => {}); }catch(e){}
+      }, 30000);
+    }
+  }
+  setTimeout(v217StartHeartbeat, 10000);
+})();
+
+/* ---------- 6) One-time local cache reset on every device ---------- */
+(function v217LocalReset(){
+  try{
+    if (localStorage.getItem(V217_LS_UI) === '1') return;
+    for (let i = localStorage.length - 1; i >= 0; i--){
+      const k = localStorage.key(i);
+      if (k && (
+        k.startsWith('bl_v131_rows_') ||
+        k === 'bl_v131_fit' ||
+        k === 'bl_v149_fit' ||
+        k === 'bl_v153_potd' ||
+        k === 'bl_v163_rows' ||
+        k === 'bl_v145_pub2' ||
+        k === 'bl_v145_pubj' ||
+        k === 'bl_v214_crec_v1' ||
+        k === 'bl_v212_mrec_v1'
+      )) localStorage.removeItem(k);
+    }
+    if (typeof V145 !== 'undefined') V145.stat = {};
+    if (typeof V163R !== 'undefined'){ V163R.rows = null; V163R.rowsAt = 0; }
+    if (typeof V142 !== 'undefined'){ V142.lastPubJ = ''; V142.pub2 = null; V142.pub2At = 0; }
+    if (typeof V153 !== 'undefined'){ V153.hist = { days: {}, at: 0 }; }
+    if (typeof V149 !== 'undefined'){ V149.byDay = {}; V149.info = {}; }
+    if (typeof V214 !== 'undefined'){ V214.crec = null; }
+    if (typeof V212 !== 'undefined'){ V212.mrec = null; }
+    localStorage.setItem(V217_LS_UI, '1');
+  }catch(e){}
+})();
+
+/* ---------- 7) One-time publisher repair: POTD backdate fix, Nov 23 backfill, meta, learner & Results sync ---------- */
+async function v217RepairHistory(force){
+  if (V217.repairing) return { busy: true };
+  if (!force && localStorage.getItem(V217_LS_REPAIR) === '1') return { skipped: true };
+  if (typeof mlogOn !== 'function' || !mlogOn()) return null;
+  if (!force && (typeof v154Pub !== 'function' || !v154Pub())) return null;
+  if (typeof MLOG === 'undefined' || !MLOG.raw || !MLOG.at) return null;
+
+  const db = typeof mlogFS === 'function' ? mlogFS() : null;
+  if (!db) return null;
+
+  V217.repairing = true;
+  const stats = {
+    potdUnbackdated: 0,
+    potdFixedDays: [],
+    ungradedBackfilled: 0,
+    ungradeableMarked: 0,
+    shardsPatched: 0,
+    sumsRebuilt: 0,
+    metaRefreshed: false,
+    paperRetried: false
+  };
+
+  try{
+    // Ensure MLOG holds full history back to 20261119
+    if (typeof mlogLoad === 'function' && (!MLOG.loadedFrom || MLOG.loadedFrom > '20261119')){
+      try{ await mlogLoad(true, '20261119'); }catch(e){}
+    }
+
+    // A) Fix backdated POTD drops (restore honest post-tip removal timestamp + e.excluded)
+    const St = typeof v131Store === 'function' ? v131Store() : null;
+    const now = Date.now();
+    const cmAll = typeof v215DayCoordModelKeys === 'function' ? v215DayCoordModelKeys(null) : new Set();
+
+    const fixPotdMap = (D, d) => {
+      let changed = false;
+      if (!D || typeof D !== 'object') return false;
+      if (D.games){
+        for (const k of Object.keys(D.games)){
+          const e = D.games[k];
+          if (!e) continue;
+          const isBackdatedV215 = e.drop && /excluded \(v215\)/i.test(String(e.drop.why || ''));
+          const isCm = cmAll.has('g|' + k);
+          if (isBackdatedV215 || (d >= '20261126' && isCm && !e.excluded)){
+            const realAt = (+e.rv && +e.rv > (+e.st || 0)) ? +e.rv : now;
+            const why = (e.drop && e.drop.why) || 'model/coord excluded from POTD (v215)';
+            if (e.drop && +e.drop.at < (+e.st || 0)){
+              e.drop = { at: realAt, why, v: (e.drop.v || 'watch') };
+            }
+            if (!e.drop) e.drop = { at: realAt, why, v: 'watch' };
+            e.excluded = why;
+            e.excludedAt = realAt;
+            stats.potdUnbackdated++;
+            changed = true;
+          }
+        }
+      }
+      if (D.props){
+        for (const k of Object.keys(D.props)){
+          const e = D.props[k];
+          if (!e) continue;
+          const isBackdatedV215 = e.drop && /excluded \(v215\)/i.test(String(e.drop.why || ''));
+          const isPausedP = typeof V215_PAUSE_AT === 'number' && (+e.st || +e.at || 0) >= V215_PAUSE_AT;
+          if (isBackdatedV215 || (d >= '20261126' && isPausedP && !e.excluded)){
+            const realAt = (+e.rv && +e.rv > (+e.st || 0)) ? +e.rv : now;
+            const why = (e.drop && e.drop.why) || 'paused prop excluded (v215)';
+            if (e.drop && +e.drop.at < (+e.st || 0)){
+              e.drop = { at: realAt, why, v: (e.drop.v || 'watch') };
+            }
+            if (!e.drop) e.drop = { at: realAt, why, v: 'watch' };
+            e.excluded = why;
+            e.excludedAt = realAt;
+            stats.potdUnbackdated++;
+            changed = true;
+          }
+        }
+      }
+      return changed;
+    };
+
+    if (St && St.days){
+      for (const emptyDay of ['20261125', '20261126', '20261127']){
+        const cur = St.days[emptyDay];
+        if (!cur || !cur.none || Object.keys(cur.games || {}).length || Object.keys(cur.props || {}).length){
+          St.days[emptyDay] = { games: {}, props: {}, none: 1, at: now };
+          stats.potdFixedDays.push(emptyDay);
+        }
+      }
+      for (const d of Object.keys(St.days)){
+        if (d < '20261126') continue;
+        if (fixPotdMap(St.days[d], d) && !stats.potdFixedDays.includes(d)) stats.potdFixedDays.push(d);
+      }
+      if (typeof v131StoreSave === 'function') v131StoreSave();
+      if (typeof V132 !== 'undefined') V132.shared = St;
+      if (typeof V153 !== 'undefined' && V153.hist && V153.hist.days){
+        for (const d of ['20261125', '20261126', '20261127']) V153.hist.days[d] = { games: {}, props: {}, none: 1, fin: 1 };
+        for (const d of Object.keys(V153.hist.days)){
+          if (d >= '20261128' && St.days[d]) V153.hist.days[d] = Object.assign({}, St.days[d], { fin: 1 });
+        }
+        try{ localStorage.setItem(V153.key, JSON.stringify(V153.hist)); }catch(e){}
+      }
+      if (typeof v132Col === 'function'){
+        const col = v132Col();
+        if (col){
+          for (const emptyDay of ['20261125', '20261126', '20261127']){
+            if (stats.potdFixedDays.includes(emptyDay)){
+              try{ await col.doc(emptyDay).set({ d: emptyDay, games: {}, props: {}, none: 1, at: now }); }catch(e){}
+            }
+          }
+          for (const fd of stats.potdFixedDays){
+            if (fd >= '20261128' && St.days[fd]){
+              try{ await col.doc(fd).set({ d: fd, games: St.days[fd].games || {}, props: St.days[fd].props || {}, at: now }, { merge: true }); }catch(e){}
+            }
+          }
+        }
+      }
+      if (typeof v154Put === 'function'){
+        await v154Put('potd', Object.assign({ at: now }, typeof v154Trim === 'function' ? v154Trim(St) : St));
+      }
+    }
+
+    // B) Grade Nov 23's (and Nov 19-27) ungraded past rows in Firestore & MLOG.raw
+    const today = mlogDay(now);
+    const snap = await db.collection('modelLog').get();
+    const patches = new Map();
+    const markPatch = (docId, ref, id, o) => {
+      let p = patches.get(docId);
+      if (!p){ p = { ref, patch: {} }; patches.set(docId, p); }
+      p.patch[id] = o;
+    };
+
+    const dueDocs = [];
+    snap.forEach(doc => {
+      const data = doc.data() || {};
+      const day = data.d || String(doc.id).slice(0, 8);
+      if (!day || day < '20261119' || day >= today) return;
+      dueDocs.push({ docId: doc.id, ref: doc.ref, day, rows: data.r || {} });
+    });
+
+    // Collect distinct events needed for grading ungraded rows
+    const gameEvs = new Map(), propEvs = new Map();
+    for (const dInfo of dueDocs){
+      for (const [, o] of Object.entries(dInfo.rows)){
+        if (!o || o.res) continue;
+        if ((+o.t || 0) >= now - 4 * 3600000) continue;
+        const key = `${o.l}|${o.ev}`;
+        if (o.b === 'games' && !gameEvs.has(key)) gameEvs.set(key, { l: o.l, ev: o.ev, t: +o.t || +o.at || now });
+        if (o.b === 'props' && !propEvs.has(key)) propEvs.set(key, { l: o.l, ev: o.ev, t: +o.t || +o.at || now });
+      }
+    }
+
+    const gameFinMap = new Map();
+    if (gameEvs.size && typeof uniFinFor === 'function'){
+      const gTasks = [...gameEvs.entries()].map(([k, info]) => async () => {
+        try{ gameFinMap.set(k, await uniFinFor(info.l, info.ev, info.t)); }catch(e){}
+      });
+      if (typeof pool === 'function') await pool(gTasks, 4);
+      else for (const t of gTasks) await t();
+    }
+
+    const propBoxMap = new Map();
+    if (propEvs.size && typeof uniBoxFor === 'function'){
+      const pTasks = [...propEvs.entries()].map(([k, info]) => async () => {
+        try{ propBoxMap.set(k, await uniBoxFor(info.l, info.ev)); }catch(e){}
+      });
+      if (typeof pool === 'function') await pool(pTasks, 4);
+      else for (const t of pTasks) await t();
+    }
+
+    for (const dInfo of dueDocs){
+      for (const [id, o] of Object.entries(dInfo.rows)){
+        if (!o || o.res) continue;
+        if ((+o.t || 0) >= now - 4 * 3600000) continue;
+        const key = `${o.l}|${o.ev}`;
+        let newRes = null, newAct = null;
+        if (o.b === 'games'){
+          const fin = gameFinMap.get(key);
+          if (fin && fin.canceled){ newRes = 'void'; }
+          else if (fin && fin.done && typeof uniGradeGameRow === 'function'){
+            const gr = uniGradeGameRow({ mk: o.mk, l: o.l, side: o.sd, pt: o.pt }, fin);
+            if (gr && gr.res){ newRes = gr.res; newAct = gr.act; }
+          }
+        } else if (o.b === 'props'){
+          const bx = propBoxMap.get(key);
+          if (bx && typeof uniGradePropRow === 'function'){
+            const gr = uniGradePropRow({ l: o.l, kind: o.k, pid: o.pid, pn: o.pn, side: o.sd, pt: o.pt }, bx);
+            if (gr && gr.res){ newRes = gr.res; newAct = gr.act; }
+          }
+        }
+        if (!newRes && (now - (+o.t || +o.at || 0)) > 4 * 86400000){
+          newRes = 'ungradeable';
+          stats.ungradeableMarked++;
+        } else if (newRes){
+          stats.ungradedBackfilled++;
+        }
+        if (newRes){
+          o.res = newRes;
+          if (newAct != null) o.act = newAct;
+          o.g = now;
+          markPatch(dInfo.docId, dInfo.ref, id, o);
+          const pd = mlogDay(+o.t || +o.at || 0) || dInfo.day;
+          let m = MLOG.raw.get(pd);
+          if (!m){ m = new Map(); MLOG.raw.set(pd, m); }
+          m.set(id, o);
+        }
+      }
+    }
+    V217.gradedBackfill = stats.ungradedBackfilled + stats.ungradeableMarked;
+
+    for (const [, p] of patches){
+      try{
+        await p.ref.set({ r: p.patch, u: now }, { merge: true });
+        stats.shardsPatched++;
+      }catch(e){ console.warn('v217 shard patch', e); }
+    }
+
+    // C) Rebuild MLOG.sums, V145.stat, V131/V149, props/model/coord learners, days2, rows, learn, meta, paperlog
+    if (typeof v163Rebucket === 'function') v163Rebucket();
+    if (typeof V145 !== 'undefined'){ V145.stat = {}; V145.sig = {}; }
+    if (MLOG.sums){
+      for (const [k, s] of [...MLOG.sums]) MLOG.sums.set(k, Object.assign({}, s, { final: false, dd: 0, v217: 0 }));
+    }
+    MLOG.ver++;
+    if (typeof mlogWriteFinalSums === 'function'){
+      for (let i = 0; i < 4; i++) await mlogWriteFinalSums();
+      stats.sumsRebuilt = MLOG.sums ? MLOG.sums.size : 0;
+    }
+
+    try{
+      for (let i = localStorage.length - 1; i >= 0; i--){
+        const k = localStorage.key(i);
+        if (k && (k.startsWith('bl_v131_rows_') || k === 'bl_v131_fit' || k === 'bl_v149_fit' || k === 'bl_v163_rows')) localStorage.removeItem(k);
+      }
+      if (typeof V131 !== 'undefined'){
+        V131.rows.clear(); V131.byDay = {}; V131.log = [];
+        V131.seg = { demote: {}, promote: {} }; V131.segLog = [];
+      }
+      if (typeof V149 !== 'undefined'){ V149.byDay = {}; V149.info = {}; }
+      if (typeof v131Fit === 'function') v131Fit();
+      if (typeof LEARN !== 'undefined' && LEARN.props){
+        LEARN.props.sportStats = {};
+        if (typeof UNI_LEARN !== 'undefined'){ UNI_LEARN.props = []; UNI_LEARN.at = 0; }
+        if (typeof propsLearnRetune === 'function') await propsLearnRetune({ force: true });
+        if (typeof learnSave === 'function') learnSave();
+      }
+    }catch(e){ console.warn('v217 learn rebuild', e); }
+
+    if (typeof v214SyncLearner === 'function') v214SyncLearner();
+    if (typeof v212SyncLearner === 'function') v212SyncLearner();
+
+    // Refresh stale /p/meta
+    try{
+      if (typeof v155Learn === 'function'){ await v155Learn(true); stats.metaRefreshed = true; }
+      else if (typeof v155Pub === 'function'){ await v155Pub(); stats.metaRefreshed = true; }
+    }catch(e){}
+
+    // Retry paperlog cleanly so stale V207.err clears
+    try{
+      if (typeof v207PaperPass === 'function'){ await v207PaperPass(); stats.paperRetried = true; }
+      if (typeof v207Publish === 'function') await v207Publish();
+    }catch(e){}
+
+    if (typeof V154 !== 'undefined' && V154.pubSig){
+      for (const k of ['days2', 'rows', 'learn', 'potd', 'propshadow', 'audit', 'board', 'meta']) delete V154.pubSig[k];
+    }
+    if (typeof V163R !== 'undefined') V163R.rowsPubAt = 0;
+    if (typeof v212PublishMrec === 'function') await v212PublishMrec(true);
+    if (typeof v142Publish === 'function') v142Publish(true);
+    if (typeof v163PublishRows === 'function') v163PublishRows(true);
+    if (typeof v189PublishLearn === 'function') await v189PublishLearn();
+    if (typeof v189PublishAudit === 'function') await v189PublishAudit();
+    if (typeof v142Repaint === 'function') v142Repaint();
+
+    localStorage.setItem(V217_LS_REPAIR, '1');
+    V217.repaired = true;
+    V217.lastRepair = stats;
+    return stats;
+  }catch(e){
+    console.warn('v217 repair', e);
+    return { error: String(e && e.message || e) };
+  }finally{
+    V217.repairing = false;
+  }
+}
+
+window.v217RepairHistory = v217RepairHistory;
+window.v217Status = () => ({
+  build: APP_BUILD,
+  repaired: V217.repaired,
+  locksFixed: V217.locksFixed,
+  gradedBackfill: V217.gradedBackfill,
+  lastRepair: V217.lastRepair,
+  v207Err: typeof V207 !== 'undefined' ? V207.err : null,
+  metaAt: typeof V155 !== 'undefined' ? V155.at : null,
+  v131Log: typeof V131 !== 'undefined' ? V131.log : null
+});
+
+setTimeout(function v217BootRepair(){
+  try{
+    if (localStorage.getItem(V217_LS_REPAIR) === '1') return;
+    if (typeof v154Pub === 'function' && v154Pub() && typeof MLOG !== 'undefined' && MLOG.at > 0){
+      v217RepairHistory(false);
+    } else {
+      setTimeout(v217BootRepair, 15000);
+    }
+  }catch(e){}
+}, 10000);
 </script>
 </body>
 </html>
