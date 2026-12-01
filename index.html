@@ -52676,6 +52676,182 @@ document.addEventListener('click', e => {
 document.addEventListener('input', e => {
   if (e.target && e.target.id === 'v219Input') v221AutoResizeInput();
 });
+/* ===== v222: Fix Verdict AI Status & Error Diagnostics (t460u) =====
+   - Fixes v219RefreshStatus() only refreshing the badge when ui.tab === 'ask' (v221 uses ui.tab === 'picks').
+   - Prevents initial pre-check state from painting "Offline" before /ai/models runs.
+   - Stops caching offline/unauthenticated states for 25s; re-checks automatically on Firebase auth ready.
+   - Makes the Offline pill clickable to retry and surfaces the actual backend error message cleanly.
+   ===== */
+APP_BUILD = 222;
+if (typeof V160 !== 'undefined') V160.VER = 222;
+
+(function v222InjectCss(){
+  if (document.getElementById('v222Styles')) return;
+  const st = document.createElement('style');
+  st.id = 'v222Styles';
+  st.textContent = `
+button.v221-dotpill{font-family:inherit;cursor:pointer;transition:filter .15s,border-color .15s}
+button.v221-dotpill:hover{filter:brightness(1.12);border-color:rgba(245,158,11,.65)}
+.v222-statnote{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:9px 12px;border-radius:12px;background:rgba(120,53,15,.22);border:1px solid rgba(245,158,11,.35);color:#fde68a;font-size:12.5px}
+`;
+  document.head.appendChild(st);
+})();
+
+function v222SyncStatusChrome(){
+  if (typeof v219RenderStatusBadge === 'function') v219RenderStatusBadge();
+  const setHost = document.getElementById('v219SetStatus');
+  if (setHost && typeof v219StatusBadgeHTML === 'function') setHost.innerHTML = v219StatusBadgeHTML();
+
+  const warnHost = document.getElementById('v222StatusWarn');
+  if (warnHost){
+    const st = V219.status || {};
+    const signedIn = (typeof AUTH !== 'undefined' && !!AUTH.user) || !!(V219.aiBaseOverride && V219._testToken);
+    if (signedIn && !st.checking && st.online === false && st.error && !V219.lastError){
+      warnHost.hidden = false;
+      warnHost.innerHTML = `<span>${v219Esc(st.error)}</span><button type="button" class="btn sm" id="v219RetryStatus">Retry check</button>`;
+    } else {
+      warnHost.hidden = true;
+      warnHost.innerHTML = '';
+    }
+  }
+}
+
+v219RefreshStatus = async function(force){
+  if (V219.status.checking) return V219.status;
+  const age = V219.status.checkedAt ? (Date.now() - V219.status.checkedAt) : Infinity;
+  if (!force && V219.status.online === true && age < 25000) return V219.status;
+  if (!force && V219.status.online === false && age < 3000) return V219.status;
+
+  const base = v219AiBase();
+  const tok = await v219GetToken();
+  if (!base || !tok){
+    V219.status = {
+      checkedAt: 0,
+      checking: false,
+      configured: null,
+      online: null,
+      models: [],
+      error: tok ? 'Backend URL unavailable' : 'Sign in required'
+    };
+    v222SyncStatusChrome();
+    return V219.status;
+  }
+
+  V219.status.checking = true;
+  v222SyncStatusChrome();
+  try{
+    const r = await fetch(`${base}/ai/models`, {
+      headers: { 'Authorization': 'Bearer ' + tok },
+      cache: 'no-store'
+    });
+    const d = await r.json().catch(() => null);
+    if (!r.ok || !d){
+      V219.status = {
+        checkedAt: Date.now(),
+        checking: false,
+        configured: r.status === 401 ? null : false,
+        online: false,
+        models: [],
+        error: (d && d.error) || `AI status check failed (HTTP ${r.status})`
+      };
+    } else {
+      V219.status = {
+        checkedAt: Date.now(),
+        checking: false,
+        configured: !!d.configured,
+        online: !!d.online,
+        models: Array.isArray(d.models) ? d.models : [],
+        error: d.error || ''
+      };
+      if (V219.status.online && V219.lastError && /offline|unreachable|timed out|rejected authentication/i.test(V219.lastError)){
+        V219.lastError = '';
+      }
+    }
+  }catch(e){
+    V219.status = {
+      checkedAt: Date.now(),
+      checking: false,
+      configured: null,
+      online: false,
+      models: [],
+      error: 'Could not reach Verdict AI backend.'
+    };
+  }
+  v222SyncStatusChrome();
+  return V219.status;
+};
+
+v221StatusDotHTML = function(){
+  const signedIn = (typeof AUTH !== 'undefined' && !!AUTH.user) || !!(V219.aiBaseOverride && V219._testToken);
+  if (!signedIn) return '<span class="v221-dotpill off"><span class="d"></span>Sign in</span>';
+  const st = V219.status || {};
+  if (st.checking || (!st.checkedAt && st.online !== false && st.online !== true)){
+    return '<span class="v221-dotpill"><span class="d"></span>Connecting…</span>';
+  }
+  if (st.online){
+    const avail = (st.models || []).filter(m => m.available).map(m => m.id);
+    const tip = avail.length ? ('Connected: ' + avail.join(', ')) : 'Connected to Verdict AI';
+    return `<span class="v221-dotpill ok" title="${v219Esc(tip)}"><span class="d"></span>Live AI</span>`;
+  }
+  if (st.configured === false){
+    return `<button type="button" class="v221-dotpill off" id="v219RetryStatus" title="${v219Esc(st.error || 'Click to retry')}"><span class="d"></span>Not configured</button>`;
+  }
+  return `<button type="button" class="v221-dotpill off" id="v219RetryStatus" title="${v219Esc(st.error || 'Click to retry AI connection')}"><span class="d"></span>Offline</button>`;
+};
+
+if (typeof v221RenderVerdictChat === 'function'){
+  const baseV221RenderChat = v221RenderVerdictChat;
+  v221RenderVerdictChat = function(){
+    baseV221RenderChat.apply(this, arguments);
+    const feed = document.getElementById('v219Chat');
+    if (feed && !document.getElementById('v222StatusWarn')){
+      const st = V219.status || {};
+      const signedIn = (typeof AUTH !== 'undefined' && !!AUTH.user) || !!(V219.aiBaseOverride && V219._testToken);
+      const showWarn = signedIn && !st.checking && st.online === false && st.error && !V219.lastError;
+      const warn = document.createElement('div');
+      warn.id = 'v222StatusWarn';
+      warn.className = 'v222-statnote';
+      warn.hidden = !showWarn;
+      if (showWarn){
+        warn.innerHTML = `<span>${v219Esc(st.error)}</span><button type="button" class="btn sm" id="v219RetryStatus">Retry check</button>`;
+      }
+      feed.appendChild(warn);
+    }
+  };
+}
+
+if (typeof onAuthUser === 'function'){
+  const baseOnAuthUser222 = onAuthUser;
+  onAuthUser = async function(u){
+    const r = await baseOnAuthUser222.apply(this, arguments);
+    if (u){
+      V219.status.checkedAt = 0;
+      if (typeof ui !== 'undefined' && (ui.tab === 'picks' || ui.tab === 'settings')){
+        v219RefreshStatus(true);
+      }
+    } else {
+      V219.status = { checkedAt: 0, checking: false, configured: null, online: null, models: [], error: '' };
+      v222SyncStatusChrome();
+    }
+    return r;
+  };
+}
+
+document.addEventListener('click', e => {
+  const t = e.target;
+  if (!t || !t.closest) return;
+  if (t.closest('#v219RetryStatus') || t.closest('#v219RefreshAi')){
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    v219RefreshStatus(true).then(() => {
+      if (typeof ui !== 'undefined' && ui.tab === 'picks' && typeof V221 !== 'undefined' && V221.viewMode === 'chat'){
+        v222SyncStatusChrome();
+      } else if (typeof ui !== 'undefined' && ui.tab === 'ask'){
+        v219RenderAsk();
+      }
+    });
+  }
+}, true);
 </script>
 </body>
 </html>
