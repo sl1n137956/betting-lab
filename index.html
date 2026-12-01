@@ -52170,6 +52170,512 @@ if (typeof fetchEspn === 'function'){
 window.v220Status = () => ({build: APP_BUILD, pinned: v220Pinned(), ctxAt: V220.ctxAt ? new Date(V220.ctxAt).toISOString() : null,
   ctxN: V220.ctxN, ctxErr: V220.ctxErr, ctxPubN: V220.ctxPubN, ctxPubBytes: V220.ctxPubBytes, dedup: V220.dedup, crossTm: V220.crossTm, crossSched: V220.crossSched,
   skipped: V220.skipped, revived: V220.revived, inflight: V220_INFL.size, T: V220.T});
+/* ===== v221: Verdict Tab = ChatGPT / Grok / Claude Conversational AI Chat (t458u, t459u) =====
+   - Turns the main Verdict tab (ui.tab === 'picks') into a clean, modern ChatGPT/Grok/Claude chat UI.
+   - Removes the redundant separate Ask Verdict / Ask AI nav tab (Verdict IS the AI chat).
+   - Preserves the classic multi-line Slip Checker & Photo OCR behind a clean top-right toggle pill.
+   - Enhances grounding for "what's the play of the day" + multi-team / multi-player "X and Y" questions.
+   - Preserves all v220 performance fixes, blue theme, zero dashed borders, desktop 1280px & iPhone 390px.
+   ===== */
+APP_BUILD = 221;
+if (typeof V160 !== 'undefined') V160.VER = 221;
+
+const V221 = window.V221 = {
+  viewMode: 'chat' // 'chat' | 'slip'
+};
+
+/* ---------- 1) Styles: ChatGPT / Grok / Claude Layout in Verdict Blue ---------- */
+(function v221InjectCss(){
+  if (document.getElementById('v221Styles')) return;
+  const st = document.createElement('style');
+  st.id = 'v221Styles';
+  st.textContent = `
+.v221-shell{max-width:780px;margin:0 auto;display:flex;flex-direction:column;min-height:calc(100dvh - 150px);position:relative}
+.v221-topbar{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:4px 2px 10px;flex-wrap:wrap}
+.v221-brand{display:flex;align-items:center;gap:8px;min-width:0}
+.v221-brand h2{margin:0;font-size:17px;font-weight:750;letter-spacing:-.01em;color:var(--txt)}
+.v221-dotpill{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:650;background:rgba(15,25,45,.82);border:1px solid rgba(59,122,235,.22);color:var(--mut)}
+.v221-dotpill.ok{color:#86efac;border-color:rgba(34,197,94,.35);background:rgba(20,83,45,.22)}
+.v221-dotpill.off{color:#fde68a;border-color:rgba(245,158,11,.35);background:rgba(120,53,15,.22)}
+.v221-dotpill .d{width:6px;height:6px;border-radius:50%;background:currentColor}
+.v221-topacts{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.v221-pillbtn{display:inline-flex;align-items:center;gap:5px;min-height:32px;padding:4px 11px;border-radius:999px;border:1px solid rgba(59,122,235,.24);background:rgba(13,22,38,.85);color:var(--txt2);font-size:12px;font-weight:650;cursor:pointer;transition:background .15s,border-color .15s,color .15s}
+.v221-pillbtn:hover{background:#1a2d44;border-color:rgba(96,165,250,.48);color:#fff}
+.v221-pillbtn.active{background:#1d4ed8;border-color:#60a5fa;color:#fff}
+.v221-pillcnt{background:rgba(96,165,250,.22);color:#dbeafe;border-radius:999px;padding:0 6px;font-size:10.5px;line-height:16px;font-weight:700}
+
+.v221-feed{flex:1 1 auto;display:flex;flex-direction:column;gap:18px;padding:8px 2px 24px}
+.v221-hero{margin:auto 0;padding:28px 10px 22px;display:flex;flex-direction:column;align-items:center;text-align:center;gap:12px}
+.v221-hero-ic{width:46px;height:46px;border-radius:14px;background:linear-gradient(135deg,#1d4ed8,#2563eb);display:grid;place-items:center;font-size:22px;box-shadow:0 8px 24px -8px rgba(37,99,235,.65)}
+.v221-hero h1{margin:0;font-size:24px;font-weight:800;letter-spacing:-.02em;color:var(--txt)}
+.v221-hero p{margin:0;font-size:13.5px;color:var(--mut);max-width:440px;line-height:1.45}
+.v221-starters{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;width:100%;max-width:600px;margin-top:6px}
+.v221-starter{text-align:left;padding:11px 13px;border-radius:14px;border:1px solid rgba(59,122,235,.22);background:rgba(13,22,38,.78);color:var(--txt2);font-size:13px;font-weight:600;line-height:1.35;cursor:pointer;transition:background .15s,border-color .15s,transform .1s}
+.v221-starter:hover{background:#162742;border-color:rgba(96,165,250,.5);color:#fff}
+.v221-starter:active{transform:scale(.985)}
+.v221-starter span{display:block;font-size:11.5px;font-weight:500;color:var(--mut);margin-top:2px}
+
+.v221-turn{display:flex;flex-direction:column;gap:5px}
+.v221-turn.user{align-items:flex-end}
+.v221-turn.assistant{align-items:flex-start}
+.v221-ubub{max-width:82%;padding:10px 15px;border-radius:18px;border-bottom-right-radius:5px;background:#1d4ed8;color:#fff;font-size:14px;line-height:1.48;word-break:break-word;overflow-wrap:anywhere;box-shadow:0 2px 10px -4px rgba(29,78,216,.55)}
+.v221-ablock{width:100%;padding:2px 2px 4px;color:var(--txt);font-size:14.5px;line-height:1.6;word-break:break-word;overflow-wrap:anywhere}
+.v221-ahead{display:flex;align-items:center;gap:6px;font-size:11.5px;font-weight:700;color:#93c5fd;margin-bottom:4px}
+.v221-ahead .mod{font-weight:500;color:var(--mut)}
+.v221-ablock ul{margin:6px 0 8px 18px;padding:0}
+.v221-ablock li{margin:3px 0}
+.v221-ablock code{background:rgba(59,130,246,.16);padding:1px 6px;border-radius:6px;font-size:13px}
+.v221-typing{display:inline-flex;align-items:center;gap:4px;padding:4px 0;color:#93c5fd;font-size:13px}
+
+.v221-dock{position:sticky;bottom:10px;z-index:12;margin-top:auto;padding-top:8px;background:linear-gradient(180deg,rgba(8,14,26,0),rgba(8,14,26,.88) 22%,rgba(8,14,26,.96))}
+.v221-comp{background:rgba(15,25,45,.96);border:1px solid rgba(59,122,235,.32);border-radius:20px;padding:10px 12px 8px;box-shadow:0 10px 30px -10px rgba(0,0,0,.75),0 0 0 1px rgba(147,197,253,.08) inset;display:flex;flex-direction:column;gap:8px}
+.v221-focusrow{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.v221-comp textarea{width:100%;min-height:26px;max-height:150px;resize:none;border:0;background:transparent;color:var(--txt);font-family:inherit;font-size:14.5px;line-height:1.45;padding:2px 2px}
+.v221-comp textarea:focus{outline:none}
+.v221-comp textarea::placeholder{color:var(--mut)}
+.v221-compbar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.v221-modes{display:inline-flex;align-items:center;gap:4px;background:rgba(8,14,26,.7);padding:3px;border-radius:999px;border:1px solid rgba(59,122,235,.18)}
+.v221-mpill{border:0;background:transparent;color:var(--mut);font-size:11.5px;font-weight:650;padding:4px 9px;border-radius:999px;cursor:pointer;white-space:nowrap;transition:background .15s,color .15s}
+.v221-mpill.on{background:#1d4ed8;color:#fff}
+.v221-send{min-height:34px;padding:0 14px;border-radius:999px;border:0;background:#2563eb;color:#fff;font-size:12.5px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;gap:5px;transition:background .15s,opacity .15s}
+.v221-send:hover{background:#3b82f6}
+.v221-send.stop{background:#dc2626}
+.v221-authbar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:6px 4px}
+
+.v221-slipwrap{max-width:960px;margin:0 auto}
+.v221-sliphead{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;flex-wrap:wrap}
+
+@media (max-width:999.98px){
+  .v221-shell{min-height:calc(100dvh - 178px);padding-bottom:78px}
+  .v221-dock{bottom:calc(74px + env(safe-area-inset-bottom,0px));padding-bottom:2px}
+}
+@media (max-width:600px){
+  .v221-starters{grid-template-columns:1fr}
+  .v221-hero h1{font-size:21px}
+  .v221-ubub{max-width:90%}
+}
+`;
+  document.head.appendChild(st);
+})();
+
+/* ---------- 2) Unify Navigation: remove separate Ask AI / Ask Verdict tab ---------- */
+function v221StripAskNav(){
+  document.querySelectorAll('#tabs [data-tab="ask"], #bottomNav [data-tab="ask"], #moreSheet [data-tab="ask"]').forEach(el => el.remove());
+}
+v219EnsureNav = function(){ v221StripAskNav(); };
+v221StripAskNav();
+
+if (typeof setTab === 'function'){
+  const baseSetTab221 = setTab;
+  setTab = function(t, opts){
+    if (t === 'ask'){
+      t = 'picks';
+      V221.viewMode = 'chat';
+    }
+    return baseSetTab221.call(this, t, opts);
+  };
+}
+if (typeof ui !== 'undefined' && ui.tab === 'ask'){
+  ui.tab = 'picks';
+  V221.viewMode = 'chat';
+}
+
+/* ---------- 3) Conversational Prompt + POTD + Multi-Entity Grounding ---------- */
+function v221GetPotdContext(){
+  const allPlays = (typeof plays !== 'undefined' && Array.isArray(plays)) ? plays : [];
+  const allProps = (typeof props !== 'undefined' && Array.isArray(props)) ? props : [];
+  const items = [];
+  const seen = new Set();
+
+  for (const p of allPlays){
+    if (!p || p.verdict !== 'good' || p.tailedKeep) continue;
+    let isPod = false;
+    try{ isPod = typeof v131IsPotd === 'function' && !!v131IsPotd('games', p); }catch(e){}
+    if (isPod && !seen.has(p.id)){
+      seen.add(p.id);
+      items.push({
+        type: 'game',
+        league: (p.g?.league || '').toUpperCase(),
+        matchup: p.g ? `${p.g.away?.short || p.g.away?.name} @ ${p.g.home?.short || p.g.home?.name}` : null,
+        pick: p.label,
+        market: p.mk,
+        odds: v219FmtOdds(p.sd?.best?.price),
+        openLine: p.sd?.openTxt || null,
+        modelWinPct: p.p != null ? Math.round(p.p * 1000) / 10 : null,
+        edgePct: p.edge != null ? Math.round(p.edge * 1000) / 10 : null,
+        reasons: (p.reasons || []).slice(0, 4)
+      });
+    }
+  }
+  // Check stored today's frozen POTD list in case game already started
+  try{
+    const today = typeof v131Day === 'function' ? v131Day(Date.now()) : '';
+    if (today && typeof v153Shown === 'function'){
+      for (const o of v153Shown(today)){
+        const lbl = o && (o.lbl || o.label || '');
+        if (!lbl || seen.has(lbl)) continue;
+        if (!items.some(x => x.pick === lbl)){
+          seen.add(lbl);
+          items.push({
+            type: 'recorded_potd',
+            league: (o.lg || '').toUpperCase(),
+            pick: lbl,
+            odds: v219FmtOdds(o.pr),
+            status: o.res || 'pending'
+          });
+        }
+      }
+    }
+  }catch(e){}
+
+  // Props are paused, but check just in case
+  void allProps;
+  return {
+    count: items.length,
+    plays: items,
+    note: items.length ? null : 'No Play of the Day is listed on today\'s board right now (games need 58%+ model win chance at -250 to +150).'
+  };
+}
+
+const baseBuildCtx219 = typeof v219BuildContext === 'function' ? v219BuildContext : null;
+v219BuildContext = function(userQuery, focusPlayId, snap){
+  const ctx = baseBuildCtx219 ? baseBuildCtx219(userQuery, focusPlayId, snap) : {};
+  const allGames = (snap && snap.games) || (typeof games !== 'undefined' && Array.isArray(games) ? games : []);
+  const allPlays = (snap && snap.plays) || (typeof plays !== 'undefined' && Array.isArray(plays) ? plays : []);
+  const allProps = (snap && snap.props) || (typeof props !== 'undefined' && Array.isArray(props) ? props : []);
+  const qNorm = v219Norm(userQuery);
+  const terms = v219ExpandQueryTokens(qNorm);
+
+  // Ensure multi-game ("X and Y") matching returns up to 6 distinct matched games (not capped at 3)
+  const pMatch = v219FindStrictPlayerMatches(qNorm, allProps, allGames);
+  const multiGames = [];
+  const seenGid = new Set();
+  const addG = (g) => {
+    if (g && g.id && !seenGid.has(g.id)){
+      seenGid.add(g.id);
+      multiGames.push(g);
+    }
+  };
+  for (const g of pMatch.matchedGames) addG(g);
+  for (const g of allGames){
+    const txt = v219GameTeamsText(g);
+    if (!txt) continue;
+    for (const t of terms){
+      if (t.length >= 3 && txt.includes(t)){ addG(g); break; }
+    }
+  }
+  if (multiGames.length > (ctx.matchedGames ? ctx.matchedGames.length : 0)){
+    ctx.matchedGames = multiGames.slice(0, 6).map(g => v219SerializeGame(g, allPlays, allProps));
+  }
+  if (pMatch.matchedProps.length > (ctx.playerMatches ? ctx.playerMatches.length : 0)){
+    ctx.playerMatches = pMatch.matchedProps.slice(0, 10).map(v219SerializeProp);
+  }
+
+  ctx.playOfTheDay = snap && snap.playOfTheDay ? snap.playOfTheDay : v221GetPotdContext();
+  return ctx;
+};
+window.v219BuildContext = v219BuildContext;
+
+v219SystemPrompt = function(ctxObj){
+  return [
+    'You are Verdict, the sharp AI sports betting assistant inside the Verdict app.',
+    'CONVERSATION STYLE:',
+    '- Respond naturally like ChatGPT, Grok, or Claude texting back to a friend — direct, clear, conversational plain English.',
+    '- Lead right away with the direct answer (for example, name the Play of the Day or give your honest take on the games asked about in the first sentence).',
+    '- Keep responses tight and easy to skim (usually 2 to 6 short sentences or a few clean bullets), with no stiff robotic templates unless asked for a deep breakdown.',
+    '',
+    'CRITICAL GROUNDING RULES (NEVER VIOLATE):',
+    '1. Use ONLY odds, lines, records, injuries, win probabilities, edges, and stats explicitly present in VERDICT_LIVE_CONTEXT below.',
+    '2. NEVER invent or guess stats, Usage%, line moves, injuries, goalie/QB news, or records from memory.',
+    '3. If a requested team, game, player, or stat is missing or null in VERDICT_LIVE_CONTEXT (or Play of the Day count is 0), say so plainly and casually ("No Play of the Day on the board right now", "I don\'t see that team on today\'s board", etc.).',
+    '4. Strictly keep each team\'s stats, injuries, and leaders tied ONLY to that exact team/game. Never mix players or injuries from another matchup.',
+    '5. Player Props are currently PAUSED (shadow-only) — never present a player prop as an active Pick.',
+    '6. Verdict grades on DraftKings American odds with a hard -250 floor and never forces picks.',
+    '',
+    'VERDICT_LIVE_CONTEXT:',
+    JSON.stringify(ctxObj)
+  ].join('\n');
+};
+
+/* ---------- 4) Render Verdict Tab: Clean ChatGPT / Grok / Claude UI + Slip Checker Toggle ---------- */
+function v221StatusDotHTML(){
+  const signedIn = (typeof AUTH !== 'undefined' && !!AUTH.user) || !!(V219.aiBaseOverride && V219._testToken);
+  if (!signedIn) return '<span class="v221-dotpill off"><span class="d"></span>Sign in</span>';
+  const st = V219.status;
+  if (st.checking) return '<span class="v221-dotpill"><span class="d"></span>Connecting…</span>';
+  if (st.online) return '<span class="v221-dotpill ok"><span class="d"></span>Live AI</span>';
+  if (st.configured === false) return '<span class="v221-dotpill off"><span class="d"></span>Not configured</span>';
+  return '<span class="v221-dotpill off"><span class="d"></span>Offline</span>';
+}
+
+function v221AutoResizeInput(){
+  const el = document.getElementById('v219Input');
+  if (!el) return;
+  el.style.height = 'auto';
+  el.style.height = Math.min(150, Math.max(26, el.scrollHeight)) + 'px';
+}
+
+function v221RenderVerdictChat(){
+  const v = document.getElementById('view');
+  if (!v) return;
+  const signedIn = (typeof AUTH !== 'undefined' && !!AUTH.user) || !!(V219.aiBaseOverride && V219._testToken);
+  if (signedIn && !V219.status.checkedAt && !V219.status.checking){
+    setTimeout(() => v219RefreshStatus(false), 0);
+  }
+  const focusLab = v219FocusLabel();
+  const slipCount = (typeof PK !== 'undefined' && Array.isArray(PK.legs)) ? PK.legs.length : 0;
+  const gN = typeof games !== 'undefined' && Array.isArray(games) ? games.length : 0;
+  const pN = typeof plays !== 'undefined' && Array.isArray(plays) ? plays.filter(p => p && p.verdict === 'good').length : 0;
+  const hasHistory = (V219.history && V219.history.length > 0) || V219.streaming;
+
+  const modesHtml = V219_MODES.map(m =>
+    `<button type="button" class="v221-mpill${V219.mode===m.id?' on':''}" data-v219-mode="${m.id}" title="${v219Esc(m.model + ' — ' + m.hint)}">${m.id==='fast'?'⚡ Fast':m.id==='advanced'?'🧠 Advanced':'🔬 Deep'}</button>`
+  ).join('');
+
+  const turnsHtml = (V219.history || []).map(m => {
+    if (m.role === 'user'){
+      return `<div class="v221-turn user"><div class="v221-ubub">${v219Esc(m.content).replace(/\n/g,'<br>')}</div></div>`;
+    }
+    const modeLabel = (V219_MODES.find(x => x.model === m.model) || {}).label || 'Fast';
+    const thinkHtml = m.thinking
+      ? `<details class="v219-think"><summary>Reasoning</summary><pre>${v219Esc(m.thinking)}</pre></details>`
+      : '';
+    return `<div class="v221-turn assistant">
+      <div class="v221-ablock">
+        <div class="v221-ahead">⚖️ Verdict <span class="mod">· ${v219Esc(modeLabel)}</span></div>
+        ${thinkHtml}
+        <div>${v219FormatMd(m.content)}</div>
+      </div>
+    </div>`;
+  }).join('');
+
+  const streamHtml = V219.streaming ? `<div class="v221-turn assistant">
+    <div class="v221-ablock">
+      <div class="v221-ahead">⚖️ Verdict <span class="mod">· ${v219Esc(v219ModeObj().label)}</span></div>
+      <details class="v219-think" id="v219StreamThink"${V219.streamThink ? '' : ' hidden'}><summary>Reasoning…</summary><pre>${v219Esc(V219.streamThink)}</pre></details>
+      <div id="v219StreamContent">${V219.streamText ? v219FormatMd(V219.streamText) : '<span class="v221-typing">Thinking…</span>'}</div>
+    </div>
+  </div>` : '';
+
+  const emptyHero = !hasHistory ? `<div class="v221-hero">
+    <div class="v221-hero-ic" aria-hidden="true">⚖️</div>
+    <h1>What are we betting today?</h1>
+    <p>Ask me like we're texting — Play of the Day, any matchup, odds, injuries, or model records. ${gN ? `${gN} games · ${pN} Picks loaded.` : 'Loading today\'s board…'}</p>
+    <div class="v221-starters">
+      <button type="button" class="v221-starter" data-v219-q="What's the play of the day?">What's the play of the day?<span>Today's top-rated POTD &amp; why</span></button>
+      <button type="button" class="v221-starter" data-v219-q="What are the best picks on today's board?">Best picks on the board<span>Top live plays &amp; DraftKings odds</span></button>
+      <button type="button" class="v221-starter" data-v219-q="Break down tonight's NBA games and key injuries.">Break down tonight's NBA slate<span>Matchups, rest &amp; injury news</span></button>
+      <button type="button" class="v221-starter" data-v219-q="How are the model specialists doing so far?">How's the model team doing?<span>Coordinator &amp; specialist records</span></button>
+    </div>
+  </div>` : '';
+
+  const errHtml = V219.lastError ? `<div class="v219-err">
+    <span>${v219Esc(V219.lastError)}</span>
+    <span style="display:flex;gap:6px">
+      ${V219.mode !== 'fast' ? '<button type="button" class="btn sm" id="v219FallbackFast">Switch to Fast</button>' : ''}
+      <button type="button" class="btn sm" id="v219RetryStatus">Retry check</button>
+    </span>
+  </div>` : '';
+
+  const composerInner = signedIn ? `
+    ${focusLab ? `<div class="v221-focusrow"><span class="v219-ctxpill">Focused: ${v219Esc(focusLab)} <button type="button" id="v219ClearFocus" aria-label="Clear focused play">×</button></span></div>` : ''}
+    <textarea id="v219Input" rows="1" placeholder="Ask Verdict anything…" ${V219.streaming ? 'disabled' : ''}></textarea>
+    <div class="v221-compbar">
+      <div class="v221-modes" role="group" aria-label="AI mode">${modesHtml}</div>
+      <div style="display:flex;align-items:center;gap:6px">
+        <button type="button" class="v221-pillbtn" data-v221-mode="slip" title="Open multi-line slip & screenshot checker">🧾 Slip${slipCount ? ` <span class="v221-pillcnt">${slipCount}</span>` : ''}</button>
+        ${V219.streaming
+          ? '<button type="button" class="v221-send stop" id="v219StopBtn">Stop</button>'
+          : '<button type="button" class="v221-send" id="v219SendBtn">Send ↑</button>'}
+      </div>
+    </div>` : `
+    <div class="v221-authbar">
+      <div>
+        <div style="font-size:13.5px;font-weight:700;color:var(--txt)">Sign in to chat with Verdict</div>
+        <div class="mut" style="font-size:12px">Uses your live self-hosted AI with per-user auth &amp; rate limits.</div>
+      </div>
+      <button type="button" class="v221-send" id="v219SignInBtn">Sign in</button>
+    </div>`;
+
+  v.innerHTML = `<div class="v221-shell">
+    <div class="v221-topbar">
+      <div class="v221-brand">
+        <h2>⚖️ Verdict</h2>
+        <span id="v219StatusHost">${v221StatusDotHTML()}</span>
+      </div>
+      <div class="v221-topacts">
+        ${hasHistory ? '<button type="button" class="v221-pillbtn" id="v219ClearChat">+ New chat</button>' : ''}
+        <button type="button" class="v221-pillbtn" data-v221-mode="slip">🧾 Slip checker${slipCount ? ` <span class="v221-pillcnt">${slipCount}</span>` : ''}</button>
+      </div>
+    </div>
+
+    <div class="v221-feed" id="v219Chat" aria-live="polite">
+      ${emptyHero}${turnsHtml}${streamHtml}${errHtml}
+    </div>
+
+    <div class="v221-dock">
+      <div class="v221-comp">
+        ${composerInner}
+      </div>
+    </div>
+  </div>`;
+
+  v221AutoResizeInput();
+  if (hasHistory){
+    window.scrollTo({ top: document.body.scrollHeight, behavior: 'auto' });
+  }
+}
+
+/* Override v219 helpers so status badge & streaming updates paint inside the new Verdict shell */
+v219RenderStatusBadge = function(){
+  const host = document.getElementById('v219StatusHost');
+  if (host) host.innerHTML = v221StatusDotHTML();
+};
+v219RenderAsk = function(){
+  if (typeof ui !== 'undefined' && ui.tab === 'picks' && V221.viewMode === 'chat'){
+    v221RenderVerdictChat();
+  }
+};
+v219PatchStreamingBubble = function(){
+  const b = document.getElementById('v219StreamContent');
+  if (b){
+    b.innerHTML = V219.streamText ? v219FormatMd(V219.streamText) : '<span class="v221-typing">Thinking…</span>';
+    window.scrollTo({ top: document.body.scrollHeight, behavior: 'auto' });
+  }
+  const th = document.getElementById('v219StreamThink');
+  if (th && V219.streamThink){
+    th.hidden = false;
+    const pre = th.querySelector('pre');
+    if (pre) pre.textContent = V219.streamThink;
+  }
+};
+
+/* ---------- 5) Hook Verdict tab (renderPicks / render / softRender / pick popup) ---------- */
+if (typeof renderPicks === 'function'){
+  const baseRenderPicks221 = renderPicks;
+  renderPicks = function(){
+    if (V221.viewMode === 'chat'){
+      v221RenderVerdictChat();
+      return;
+    }
+    const r = baseRenderPicks221.apply(this, arguments);
+    const v = document.getElementById('view');
+    if (v && !v.querySelector('.v221-sliphead')){
+      const bar = document.createElement('div');
+      bar.className = 'v221-sliphead';
+      bar.innerHTML = `<button type="button" class="v221-pillbtn active" data-v221-mode="chat">← Back to Verdict AI Chat</button>
+        <span class="mut" style="font-size:12px">Multi-line &amp; screenshot slip checker</span>`;
+      v.insertBefore(bar, v.firstChild);
+    }
+    return r;
+  };
+}
+
+if (typeof syncTabChrome === 'function'){
+  const baseSTC221 = syncTabChrome;
+  syncTabChrome = function(){
+    v221StripAskNav();
+    return baseSTC221.apply(this, arguments);
+  };
+}
+
+if (typeof render === 'function'){
+  const baseRender221 = render;
+  render = function(){
+    if (typeof ui !== 'undefined' && ui.tab === 'picks' && V221.viewMode === 'chat'){
+      try{ if (typeof renderChips === 'function') renderChips(); }catch(e){}
+      try{ if (typeof updateFilterChrome === 'function') updateFilterChrome(); }catch(e){}
+      try{ if (typeof syncTabChrome === 'function') syncTabChrome(); }catch(e){}
+      try{
+        const vis = v => typeof filtered === 'function' ? filtered(plays.filter(p=>p.verdict===v), true).length : 0;
+        if (typeof setTabCount === 'function') ['good','watch','avoid'].forEach(t => setTabCount(t, vis(t)));
+        if (typeof updatePropTabCounts === 'function') updatePropTabCounts();
+        if (typeof updatePullDots === 'function') updatePullDots();
+      }catch(e){}
+      const inp = document.getElementById('v219Input');
+      if (V219.streaming || (inp && (document.activeElement === inp || inp.value.trim()))){
+        v219RenderStatusBadge();
+      } else {
+        v221RenderVerdictChat();
+      }
+      v221StripAskNav();
+      return;
+    }
+    const r = baseRender221.apply(this, arguments);
+    v221StripAskNav();
+    return r;
+  };
+}
+
+if (typeof softRender === 'function'){
+  const baseSoft221 = softRender;
+  softRender = function(){
+    if (typeof ui !== 'undefined' && ui.tab === 'picks' && V221.viewMode === 'chat'){
+      v219RenderStatusBadge();
+      const vis = v => typeof filtered === 'function' ? filtered(plays.filter(p=>p.verdict===v), true).length : 0;
+      if (typeof setTabCount === 'function') ['good','watch','avoid'].forEach(t => setTabCount(t, vis(t)));
+      if (typeof updatePropTabCounts === 'function') updatePropTabCounts();
+      if (typeof updatePullDots === 'function') updatePullDots();
+      return;
+    }
+    return baseSoft221.apply(this, arguments);
+  };
+}
+
+/* Override the pick popup "Ask Verdict about this play" click cleanly so it opens Verdict chat directly */
+document.addEventListener('click', e => {
+  const t = e.target;
+  if (!t || !t.closest) return;
+
+  const modeToggle = t.closest('[data-v221-mode]');
+  if (modeToggle){
+    e.preventDefault();
+    e.stopPropagation();
+    const m = modeToggle.getAttribute('data-v221-mode');
+    V221.viewMode = (m === 'slip') ? 'slip' : 'chat';
+    if (typeof setTab === 'function' && (typeof ui === 'undefined' || ui.tab !== 'picks')) setTab('picks');
+    if (typeof render === 'function') render();
+    window.scrollTo({ top: 0 });
+    return;
+  }
+
+  const askCardBtn = t.closest('[data-v219-askid]');
+  if (askCardBtn){
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const pid = askCardBtn.getAttribute('data-v219-askid') || null;
+    V219.focusPlayId = pid;
+    V221.viewMode = 'chat';
+    try{ if (typeof v166Close === 'function') v166Close(); }catch(err){}
+    if (typeof setTab === 'function') setTab('picks');
+    if (typeof render === 'function') render();
+    const lbl = v219FocusLabel();
+    const signedIn = (typeof AUTH !== 'undefined' && !!AUTH.user) || !!(V219.aiBaseOverride && V219._testToken);
+    if (signedIn && lbl && !V219.streaming){
+      v219SendPrompt(`What do you think about ${lbl}?`);
+    } else {
+      window.scrollTo({ top: document.body.scrollHeight });
+    }
+    return;
+  }
+
+  // If signed out and user clicks a starter question, prompt sign-in
+  const starter = t.closest('[data-v219-q]');
+  if (starter){
+    const signedIn = (typeof AUTH !== 'undefined' && !!AUTH.user) || !!(V219.aiBaseOverride && V219._testToken);
+    if (!signedIn){
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (typeof openAuthModal === 'function') openAuthModal('signin');
+      else if (typeof setTab === 'function'){ setTab('settings'); if (typeof render === 'function') render(); }
+      return;
+    }
+  }
+}, true);
+
+document.addEventListener('input', e => {
+  if (e.target && e.target.id === 'v219Input') v221AutoResizeInput();
+});
 </script>
 </body>
 </html>
