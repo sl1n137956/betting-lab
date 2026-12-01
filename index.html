@@ -50887,6 +50887,1086 @@ if (typeof btCollect === 'function'){
   };
 }
 window.v218Status = () => Object.assign({build: APP_BUILD, pinned: v218Pinned()}, V218, window.v216Status ? {v216: v216Status()} : {});
+/* ===== v219: Ask Verdict AI Assistant (Self-Hosted Ollama via Secure VPS Proxy) =====
+   - Integrates "Ask Verdict" cleanly into desktop (#tabs) + iPhone (#bottomNav) + pick popups (#v166Modal).
+   - Streams NDJSON responses in real time from Verdict Worker -> HTTPS Tunnel -> VPS 127.0.0.1 proxy -> Tailscale Ollama.
+   - Modes: Fast (qwen3.5:9b, default), Advanced Reasoning (gpt-oss:20b), Deep Analysis (qwen3.5:27b).
+   - Strictly grounded in Verdict's live state (games, DK odds, factors, model votes, records, verified player/team scoping).
+   ===== */
+APP_BUILD = 219;
+if (typeof V160 !== 'undefined') V160.VER = 219;
+
+const V219_MODES = [
+  { id: 'fast',     model: 'qwen3.5:9b',  label: 'Fast',     badge: '⚡ Fast · 9B',      hint: 'Quick answers (100% GPU)' },
+  { id: 'advanced', model: 'gpt-oss:20b', label: 'Advanced', badge: '🧠 Advanced · 20B', hint: 'Multi-step reasoning' },
+  { id: 'deep',     model: 'qwen3.5:27b', label: 'Deep',     badge: '🔬 Deep · 27B',     hint: 'Deep slate breakdown' }
+];
+const V219_CHAT_LS = 'bl_v219_ask_chat_v1';
+const V219_MODE_LS = 'bl_v219_ask_mode_v1';
+
+const V219 = window.V219 = {
+  mode: (function(){ try{ const m = localStorage.getItem(V219_MODE_LS); return V219_MODES.some(x=>x.id===m) ? m : 'fast'; }catch(e){ return 'fast'; } })(),
+  history: (function(){ try{ const a = JSON.parse(localStorage.getItem(V219_CHAT_LS) || '[]'); return Array.isArray(a) ? a.slice(-20) : []; }catch(e){ return []; } })(),
+  focusPlayId: null,
+  streaming: false,
+  streamText: '',
+  streamThink: '',
+  abortCtrl: null,
+  status: { checkedAt: 0, checking: false, configured: null, online: null, models: [], error: '' },
+  aiBaseOverride: ''
+};
+
+function v219AiBase(){
+  if (V219.aiBaseOverride) return V219.aiBaseOverride.replace(/\/+$/, '');
+  return (typeof PUB_BASE === 'string' && PUB_BASE) ? PUB_BASE.replace(/\/+$/, '') : '';
+}
+function v219ModeObj(id){
+  return V219_MODES.find(m => m.id === (id || V219.mode)) || V219_MODES[0];
+}
+function v219SaveHistory(){
+  try{
+    V219.history = (V219.history || []).slice(-20);
+    localStorage.setItem(V219_CHAT_LS, JSON.stringify(V219.history));
+  }catch(e){}
+}
+function v219SetMode(id){
+  if (!V219_MODES.some(m => m.id === id)) return;
+  V219.mode = id;
+  try{ localStorage.setItem(V219_MODE_LS, id); }catch(e){}
+  if (typeof ui !== 'undefined' && ui.tab === 'ask') v219RenderAsk();
+}
+
+/* ---------- 1) Styles (blue Discord theme, ZERO dashed borders, 390px + 1280px) ---------- */
+(function v219InjectCss(){
+  if (document.getElementById('v219Styles')) return;
+  const st = document.createElement('style');
+  st.id = 'v219Styles';
+  st.textContent = `
+.v219-wrap{max-width:920px;margin:0 auto;display:flex;flex-direction:column;gap:12px}
+.v219-head{background:linear-gradient(180deg,rgba(26,45,68,.52),rgba(13,22,38,.9));border:1px solid rgba(59,122,235,.22);border-radius:16px;padding:14px 16px;display:flex;flex-direction:column;gap:10px}
+.v219-top{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.v219-title{display:flex;align-items:center;gap:10px;min-width:0}
+.v219-title h2{margin:0;font-size:18px;font-weight:750;letter-spacing:-.01em;color:var(--txt)}
+.v219-sub{font-size:12px;color:var(--mut)}
+.v219-stat{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:11.5px;font-weight:650;background:rgba(15,25,45,.85);border:1px solid rgba(59,122,235,.25);color:var(--txt2)}
+.v219-stat.ok{border-color:rgba(34,197,94,.4);color:#86efac;background:rgba(20,83,45,.28)}
+.v219-stat.off{border-color:rgba(245,158,11,.42);color:#fde68a;background:rgba(120,53,15,.28)}
+.v219-stat .sdot{width:7px;height:7px;border-radius:50%;background:currentColor}
+.v219-modes{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.v219-mbtn{flex:1 1 0;min-width:105px;min-height:40px;padding:6px 10px;border-radius:11px;border:1px solid rgba(59,122,235,.2);background:rgba(12,20,36,.75);color:var(--txt2);cursor:pointer;display:flex;flex-direction:column;align-items:flex-start;gap:1px;text-align:left;transition:background .15s,border-color .15s,color .15s}
+.v219-mbtn:hover{border-color:rgba(96,165,250,.45);color:var(--txt)}
+.v219-mbtn.on{background:#1a2d44;border-color:rgba(96,165,250,.65);color:#fff;box-shadow:0 0 0 1px rgba(147,197,253,.2) inset}
+.v219-mbtn .mlab{font-size:12.5px;font-weight:700}
+.v219-mbtn .mhint{font-size:10.5px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.v219-mbtn.on .mhint{color:#bfdbfe}
+.v219-ctxbar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12px;color:var(--txt2)}
+.v219-ctxpill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;background:rgba(37,99,235,.2);border:1px solid rgba(96,165,250,.38);color:#dbeafe;font-weight:600;max-width:100%}
+.v219-ctxpill button{border:0;background:transparent;color:#93c5fd;cursor:pointer;font-size:14px;line-height:1;padding:0 2px}
+.v219-prompts{display:flex;gap:6px;flex-wrap:wrap}
+.v219-qchip{border:1px solid rgba(59,122,235,.26);background:rgba(15,27,48,.78);color:#dbeafe;border-radius:999px;padding:6px 11px;font-size:12px;font-weight:600;cursor:pointer;transition:background .15s,border-color .15s}
+.v219-qchip:hover{background:#1a2d44;border-color:rgba(96,165,250,.5)}
+.v219-chat{background:rgba(10,18,34,.82);border:1px solid rgba(59,122,235,.18);border-radius:16px;padding:14px;min-height:300px;max-height:56vh;overflow-y:auto;display:flex;flex-direction:column;gap:12px}
+.v219-empty{margin:auto;text-align:center;max-width:440px;color:var(--mut);font-size:13.5px;line-height:1.5;padding:24px 8px}
+.v219-empty b{color:var(--txt)}
+.v219-msg{display:flex;flex-direction:column;gap:4px;max-width:88%}
+.v219-msg.user{align-self:flex-end;align-items:flex-end}
+.v219-msg.assistant{align-self:flex-start;align-items:flex-start;width:100%;max-width:94%}
+.v219-mmeta{font-size:11px;color:var(--mut);display:flex;align-items:center;gap:6px}
+.v219-bubble{padding:10px 13px;border-radius:14px;font-size:13.5px;line-height:1.52;word-break:break-word;overflow-wrap:anywhere}
+.v219-msg.user .v219-bubble{background:#1d4ed8;color:#fff;border-bottom-right-radius:4px}
+.v219-msg.assistant .v219-bubble{background:rgba(17,29,51,.95);border:1px solid rgba(59,122,235,.22);color:var(--txt);border-bottom-left-radius:4px}
+.v219-bubble ul{margin:6px 0 6px 18px;padding:0}
+.v219-bubble li{margin:2px 0}
+.v219-bubble code{background:rgba(59,130,246,.16);padding:1px 5px;border-radius:5px;font-size:12.5px}
+.v219-think{margin-bottom:6px;font-size:11.5px;color:#93c5fd;background:rgba(29,78,216,.14);border:1px solid rgba(59,130,246,.22);border-radius:8px;padding:5px 9px}
+.v219-think summary{cursor:pointer;font-weight:600}
+.v219-think pre{margin:6px 0 0;white-space:pre-wrap;font-family:inherit;color:var(--mut);font-size:11.5px;max-height:160px;overflow-y:auto}
+.v219-err{padding:10px 12px;border-radius:12px;background:rgba(120,53,15,.35);border:1px solid rgba(245,158,11,.45);color:#fde68a;font-size:12.5px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.v219-compose{background:rgba(13,22,38,.94);border:1px solid rgba(59,122,235,.24);border-radius:16px;padding:10px;display:flex;gap:8px;align-items:flex-end}
+.v219-compose textarea{flex:1 1 auto;min-width:0;min-height:44px;max-height:140px;resize:none;background:rgba(8,14,26,.9);border:1px solid rgba(59,122,235,.24);border-radius:12px;color:var(--txt);padding:10px 12px;font-family:inherit;font-size:14px;line-height:1.4}
+.v219-compose textarea:focus{outline:none;border-color:#60a5fa}
+.v219-actions{display:flex;gap:6px;flex:none}
+.v219-authgate{background:rgba(17,29,51,.9);border:1px solid rgba(59,122,235,.26);border-radius:16px;padding:24px 18px;text-align:center;display:flex;flex-direction:column;align-items:center;gap:10px}
+.v219-ask-btn{display:inline-flex;align-items:center;gap:5px;padding:5px 10px;border-radius:9px;border:1px solid rgba(96,165,250,.35);background:rgba(29,78,216,.2);color:#dbeafe;font-size:12px;font-weight:650;cursor:pointer}
+.v219-ask-btn:hover{background:rgba(29,78,216,.36)}
+.v219-setcard{margin-top:14px;background:rgba(13,22,38,.9);border:1px solid rgba(59,122,235,.24);border-radius:14px;padding:14px 16px;display:flex;flex-direction:column;gap:10px}
+.v219-setrow{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.v219-setcard input{flex:1 1 220px;min-width:0;min-height:40px;background:rgba(8,14,26,.9);border:1px solid rgba(59,122,235,.25);border-radius:10px;color:var(--txt);padding:8px 10px;font-size:13px}
+@media (max-width:767.98px){
+  .v219-chat{max-height:48dvh;min-height:240px;padding:10px}
+  .v219-msg{max-width:96%}
+  .v219-mbtn{min-width:92px;padding:6px 8px}
+  .v219-compose{padding:8px}
+}
+`;
+  document.head.appendChild(st);
+})();
+
+/* ---------- 2) Nav Injection (#tabs + #bottomNav) ---------- */
+function v219EnsureNav(){
+  const tabs = document.getElementById('tabs');
+  if (tabs && !tabs.querySelector('button[data-tab="ask"]')){
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.setAttribute('data-tab', 'ask');
+    b.innerHTML = '<span class="tab-emo" aria-hidden="true">🤖</span>Ask Verdict';
+    const anchor = tabs.querySelector('button[data-tab="results"]') || tabs.querySelector('button[data-tab="settings"]');
+    if (anchor) tabs.insertBefore(b, anchor);
+    else tabs.appendChild(b);
+  }
+  const bn = document.getElementById('bottomNav');
+  if (bn && !bn.querySelector('button[data-tab="ask"]')){
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.setAttribute('data-tab', 'ask');
+    b.setAttribute('aria-label', 'Ask AI');
+    b.innerHTML = '<span class="tab-ic"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6.5A2.5 2.5 0 0 1 6.5 4h11A2.5 2.5 0 0 1 20 6.5v7A2.5 2.5 0 0 1 17.5 16H10l-4.5 4v-4H6.5A2.5 2.5 0 0 1 4 13.5z"/><path d="M9 10h.01M12 10h.01M15 10h.01"/></svg></span><span class="tab-lab">Ask AI</span>';
+    const more = document.getElementById('btnMore');
+    if (more) bn.insertBefore(b, more);
+    else bn.appendChild(b);
+  }
+}
+v219EnsureNav();
+
+/* ---------- 3) Strictly Grounded Sports Data Context Engine (zero fabricated stats, exact player->team->game scoping) ---------- */
+const V219_TEAM_ALIASES = {
+  sixers: 'philadelphia 76ers', '76ers': 'philadelphia 76ers', philly: 'philadelphia',
+  lakers: 'los angeles lakers', clippers: 'la clippers', dubs: 'golden state warriors',
+  warriors: 'golden state warriors', celts: 'boston celtics', celtics: 'boston celtics',
+  knicks: 'new york knicks', nets: 'brooklyn nets', mavs: 'dallas mavericks',
+  cavs: 'cleveland cavaliers', twolves: 'minnesota timberwolves', wolves: 'minnesota timberwolves',
+  pels: 'new orleans pelicans', okc: 'oklahoma city thunder', thunder: 'oklahoma city thunder',
+  nugs: 'denver nuggets', nuggets: 'denver nuggets', bucks: 'milwaukee bucks',
+  suns: 'phoenix suns', heat: 'miami heat', spurs: 'san antonio spurs',
+  leafs: 'toronto maple leafs', habs: 'montreal canadiens', bruins: 'boston bruins',
+  rags: 'new york rangers', rangers: 'new york rangers', isles: 'new york islanders',
+  avs: 'colorado avalanche', bolts: 'tampa bay lightning', lightning: 'tampa bay lightning',
+  canes: 'carolina hurricanes', caps: 'washington capitals', pens: 'pittsburgh penguins',
+  oilers: 'edmonton oilers', knights: 'vegas golden knights', vgk: 'vegas golden knights',
+  chiefs: 'kansas city chiefs', bills: 'buffalo bills', ravens: 'baltimore ravens',
+  niners: 'san francisco 49ers', '49ers': 'san francisco 49ers', eagles: 'philadelphia eagles',
+  cowboys: 'dallas cowboys', lions: 'detroit lions', packers: 'green bay packers'
+};
+
+function v219Norm(s){
+  return String(s || '').toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+function v219FmtOdds(o){
+  if (o == null || !isFinite(+o)) return null;
+  const n = Math.round(+o);
+  return n > 0 ? `+${n}` : `${n}`;
+}
+function v219GameTeamsText(g){
+  if (!g) return '';
+  return v219Norm([g.away?.name, g.away?.short, g.home?.name, g.home?.short].filter(Boolean).join(' '));
+}
+function v219ExpandQueryTokens(qNorm){
+  const words = qNorm.split(' ').filter(w => w.length >= 2);
+  const expanded = new Set(words);
+  for (const w of words){
+    if (V219_TEAM_ALIASES[w]) expanded.add(V219_TEAM_ALIASES[w]);
+  }
+  return [...expanded];
+}
+
+function v219SerializeGame(g, allPlays, allProps){
+  if (!g) return null;
+  const fx = g.fx || {};
+  const dk = (g.quotes || []).find(q => q && /draftkings/i.test(q.book || '')) || (g.quotes || [])[0] || null;
+  const gamePlays = (allPlays || []).filter(p => p && p.g && p.g.id === g.id);
+  const vote = (typeof V214 !== 'undefined' && V214.byGame && V214.byGame.get) ? V214.byGame.get(g.id) : null;
+
+  const teamBlock = (side) => {
+    const t = g[side] || {};
+    const sd = fx.sides && fx.sides[side] ? fx.sides[side] : {};
+    const inj = fx.inj && Array.isArray(fx.inj[side]) ? fx.inj[side].slice(0, 8).map(x => `${x.n}${x.pos ? ' ('+x.pos+')' : ''}: ${x.st}${x.typ ? ' - '+x.typ : ''}`) : [];
+    const lead = fx.lead && Array.isArray(fx.lead[side]) ? fx.lead[side].slice(0, 4).map(x => `${x.n} ${x.cat} ${x.dv}`) : [];
+    return {
+      team: t.name || t.short || 'Unknown',
+      abbr: t.short || null,
+      record: t.rec || null,
+      splitRecord: side === 'home' ? (t.homeRec || null) : (t.roadRec || null),
+      last5: sd.form ? `${sd.form.w}-${sd.form.l}${sd.form.d ? '-'+sd.form.d : ''} (${sd.form.str})` : null,
+      restDays: sd.restDays != null ? Math.round(sd.restDays * 10) / 10 : null,
+      probable: t.probable || null,
+      injuries: inj.length ? inj : 'no reported injuries in ESPN feed',
+      leaders: lead
+    };
+  };
+
+  const dkOdds = dk ? {
+    book: dk.book || 'DraftKings',
+    awayML: dk.ml?.away != null ? v219FmtOdds(dk.ml.away) : null,
+    homeML: dk.ml?.home != null ? v219FmtOdds(dk.ml.home) : null,
+    spread: dk.sp ? `${g.away?.short} ${dk.sp.awayPt > 0 ? '+'+dk.sp.awayPt : dk.sp.awayPt} (${v219FmtOdds(dk.sp.away)}) / ${g.home?.short} ${dk.sp.homePt > 0 ? '+'+dk.sp.homePt : dk.sp.homePt} (${v219FmtOdds(dk.sp.home)})` : null,
+    total: dk.tot ? `O/U ${dk.tot.pt} (O ${v219FmtOdds(dk.tot.over)} / U ${v219FmtOdds(dk.tot.under)})` : null
+  } : null;
+
+  return {
+    gameId: g.id,
+    eventId: g.eventId || g.id,
+    league: (g.league || '').toUpperCase(),
+    matchup: `${g.away?.name || g.away?.short} @ ${g.home?.name || g.home?.short}`,
+    startISO: g.start ? new Date(g.start).toISOString() : null,
+    status: g.state || 'pre',
+    draftKingsOdds: dkOdds,
+    away: teamBlock('away'),
+    home: teamBlock('home'),
+    espnPredictor: fx.pred ? { awayWinPct: fx.pred.awayPct ?? null, homeWinPct: fx.pred.homePct ?? null } : null,
+    modelVotes: vote ? {
+      pick: vote.pick ? { label: vote.pick.label, verdict: vote.pick.verdict, source: vote.pick._v214Src || vote.pick._v212Src || null } : null,
+      specialists: Array.isArray(vote.votes) ? vote.votes.map(v => ({ id: v.id, side: v.side, p: v.p != null ? Math.round(v.p*1000)/10 : null, edge: v.edge != null ? Math.round(v.edge*1000)/10 : null })) : []
+    } : null,
+    playsOnGame: gamePlays.slice(0, 6).map(p => ({
+      id: p.id,
+      verdict: p.verdict,
+      market: p.mk,
+      label: p.label,
+      odds: p.sd?.best?.price != null ? v219FmtOdds(p.sd.best.price) : null,
+      openLine: p.sd?.openTxt || null,
+      modelWinPct: p.p != null ? Math.round(p.p * 1000) / 10 : null,
+      impliedPct: p.implied != null ? Math.round(p.implied * 1000) / 10 : null,
+      edgePct: p.edge != null ? Math.round(p.edge * 1000) / 10 : null,
+      source: p._v214Src || p._v212Src || 'base',
+      reasons: (p.reasons || []).slice(0, 5)
+    })),
+    propsCountForGame: (allProps || []).filter(pr => pr && pr.g && pr.g.id === g.id).length
+  };
+}
+
+function v219SerializeProp(p){
+  if (!p) return null;
+  const f = p.feat || {};
+  return {
+    id: p.id,
+    player: p.playerName || null,
+    team: p.team || null,
+    gameId: p.g?.id || null,
+    matchup: p.g ? `${p.g.away?.short || p.g.away?.name} @ ${p.g.home?.short || p.g.home?.name}` : null,
+    league: (p.league || p.g?.league || '').toUpperCase(),
+    market: p.kind || null,
+    side: p.side || null,
+    line: p.line ?? null,
+    odds: v219FmtOdds(p.price),
+    verdict: p.verdict || null,
+    propsStatus: 'PAUSED_SHADOW_ONLY',
+    modelWinPct: p.p != null ? Math.round(p.p * 1000) / 10 : null,
+    impliedPct: p.implied != null ? Math.round(p.implied * 1000) / 10 : null,
+    edgePct: p.edge != null ? Math.round(p.edge * 1000) / 10 : null,
+    stats: {
+      l5Avg: f.l5 != null ? Math.round(f.l5 * 10) / 10 : null,
+      l10Avg: f.l10 != null ? Math.round(f.l10 * 10) / 10 : null,
+      seasonAvg: f.avg != null ? Math.round(f.avg * 10) / 10 : null,
+      l5Min: f.min5 != null ? Math.round(f.min5 * 10) / 10 : null,
+      l10HitRate: f.l10hit != null ? Math.round(f.l10hit * 100) + '%' : null,
+      sampleGames: f.n ?? null
+    },
+    reasons: (p.reasons || []).slice(0, 4)
+  };
+}
+
+function v219FindStrictPlayerMatches(qNorm, allProps, allGames){
+  const matchedProps = [];
+  const matchedGamesById = new Map();
+  if (!qNorm || qNorm.length < 3) return { matchedProps, matchedGames: [] };
+
+  // 1. Exact/full-name or unambiguous last-name match in props[]
+  for (const p of (allProps || [])){
+    const pn = v219Norm(p && p.playerName);
+    if (!pn) continue;
+    const parts = pn.split(' ');
+    const last = parts[parts.length - 1] || '';
+    const hitFull = qNorm.includes(pn);
+    const hitLast = last.length >= 4 && new RegExp('\\b' + last + '\\b').test(qNorm);
+    if (hitFull || hitLast){
+      matchedProps.push(p);
+      if (p.g && p.g.id) matchedGamesById.set(p.g.id, p.g);
+    }
+  }
+
+  // 2. Match against g.fx.lead and g.fx.inj strictly within that game's own side (home/away)
+  for (const g of (allGames || [])){
+    if (!g || !g.fx) continue;
+    for (const side of ['away', 'home']){
+      const arr = [].concat(g.fx.lead?.[side] || [], g.fx.inj?.[side] || []);
+      for (const item of arr){
+        const pn = v219Norm(item && item.n);
+        if (!pn) continue;
+        const parts = pn.split(' ');
+        const last = parts[parts.length - 1] || '';
+        if (qNorm.includes(pn) || (last.length >= 5 && new RegExp('\\b' + last + '\\b').test(qNorm))){
+          matchedGamesById.set(g.id, g);
+        }
+      }
+    }
+  }
+  return { matchedProps, matchedGames: [...matchedGamesById.values()] };
+}
+
+function v219BuildContext(userQuery, focusPlayId, snap){
+  const allGames = (snap && snap.games) || (typeof games !== 'undefined' && Array.isArray(games) ? games : []);
+  const allPlays = (snap && snap.plays) || (typeof plays !== 'undefined' && Array.isArray(plays) ? plays : []);
+  const allProps = (snap && snap.props) || (typeof props !== 'undefined' && Array.isArray(props) ? props : []);
+  const allParlays = (snap && snap.parlays) || (typeof parlays !== 'undefined' && Array.isArray(parlays) ? parlays : []);
+
+  const qNorm = v219Norm(userQuery);
+  const terms = v219ExpandQueryTokens(qNorm);
+
+  // Focused pick/prop/parlay from card popup
+  let focusedItem = null;
+  let focusedGame = null;
+  const fid = focusPlayId || V219.focusPlayId;
+  if (fid){
+    const pl = allPlays.find(x => x && x.id === fid);
+    if (pl){
+      focusedItem = { kind: 'game_play', label: pl.label, verdict: pl.verdict, market: pl.mk, odds: v219FmtOdds(pl.sd?.best?.price), openLine: pl.sd?.openTxt || null, modelWinPct: pl.p != null ? Math.round(pl.p*1000)/10 : null, edgePct: pl.edge != null ? Math.round(pl.edge*1000)/10 : null, reasons: (pl.reasons || []).slice(0, 6) };
+      focusedGame = pl.g || allGames.find(g => g && pl.g && g.id === pl.g.id) || null;
+    } else {
+      const pr = allProps.find(x => x && x.id === fid);
+      if (pr){
+        focusedItem = v219SerializeProp(pr);
+        focusedGame = pr.g || null;
+      } else {
+        const py = allParlays.find(x => x && x.id === fid);
+        if (py) focusedItem = { kind: 'parlay', label: py.label || 'Parlay', verdict: py.verdict, odds: v219FmtOdds(py.price), legs: (py.legs || []).map(l => l.label || l.desc) };
+      }
+    }
+  }
+
+  // Strict player lookup (never falls back to unrelated team/game!)
+  const pMatch = v219FindStrictPlayerMatches(qNorm, allProps, allGames);
+
+  // Team / game lookup
+  const matchedGames = [];
+  const seenGid = new Set();
+  const pushGame = (g) => {
+    if (g && g.id && !seenGid.has(g.id)){
+      seenGid.add(g.id);
+      matchedGames.push(g);
+    }
+  };
+  if (focusedGame) pushGame(focusedGame);
+  for (const g of pMatch.matchedGames) pushGame(g);
+
+  for (const g of allGames){
+    const txt = v219GameTeamsText(g);
+    if (!txt) continue;
+    for (const t of terms){
+      if (t.length >= 3 && txt.includes(t)){
+        pushGame(g);
+        break;
+      }
+    }
+  }
+
+  // Detect if user named an athlete who is NOT on today's loaded slate
+  const looksLikePropOrPlayerAsk = /\b(points|rebounds|assists|pts|reb|ast|pra|shots|sog|yards|tds|player|prop)\b/.test(qNorm) && pMatch.matchedProps.length === 0 && matchedGames.length === 0;
+
+  // Top live Picks on board (always compact)
+  const goodPlays = allPlays
+    .filter(p => p && p.verdict === 'good')
+    .sort((a, b) => (a.rank || 99) - (b.rank || 99))
+    .slice(0, 10)
+    .map(p => ({
+      id: p.id,
+      league: (p.g?.league || '').toUpperCase(),
+      matchup: p.g ? `${p.g.away?.short} @ ${p.g.home?.short}` : null,
+      play: p.label,
+      market: p.mk,
+      odds: v219FmtOdds(p.sd?.best?.price),
+      openLine: p.sd?.openTxt || null,
+      modelWinPct: p.p != null ? Math.round(p.p * 1000) / 10 : null,
+      edgePct: p.edge != null ? Math.round(p.edge * 1000) / 10 : null,
+      source: p._v214Src || p._v212Src || 'base',
+      reasons: (p.reasons || []).slice(0, 3)
+    }));
+
+  const watchPlays = allPlays
+    .filter(p => p && p.verdict === 'watch')
+    .slice(0, 6)
+    .map(p => ({
+      league: (p.g?.league || '').toUpperCase(),
+      matchup: p.g ? `${p.g.away?.short} @ ${p.g.home?.short}` : null,
+      play: p.label,
+      odds: v219FmtOdds(p.sd?.best?.price),
+      note: (p.reasons && p.reasons[0]) || null
+    }));
+
+  // Live model & specialist records
+  let records = null;
+  try{
+    if (snap && snap.records) records = snap.records;
+    else if (typeof v214AllRecords === 'function') records = v214AllRecords();
+  }catch(e){}
+
+  // If no specific game matched & user asked generally (e.g. "today's best picks"), include up to 4 games corresponding to top Picks
+  if (!matchedGames.length && !looksLikePropOrPlayerAsk){
+    for (const p of allPlays.filter(x => x && x.verdict === 'good').slice(0, 4)){
+      if (p.g) pushGame(p.g);
+    }
+  }
+
+  return {
+    generatedAtLocal: new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles', dateStyle: 'medium', timeStyle: 'short' }) + ' PT',
+    slateCounts: {
+      totalGames: allGames.length,
+      picks: allPlays.filter(p => p && p.verdict === 'good').length,
+      watchlist: allPlays.filter(p => p && p.verdict === 'watch').length,
+      avoid: allPlays.filter(p => p && p.verdict === 'avoid').length,
+      propsLoaded: allProps.length,
+      propsStatus: 'PAUSED (shadow-only — props do not count as active Picks)'
+    },
+    focusedPlay: focusedItem,
+    playerMatches: pMatch.matchedProps.slice(0, 6).map(v219SerializeProp),
+    playerLookupNote: looksLikePropOrPlayerAsk ? 'No matching player or game was found on today\'s loaded slate. State plainly that you have no live data for that player today.' : null,
+    matchedGames: matchedGames.slice(0, 3).map(g => v219SerializeGame(g, allPlays, allProps)),
+    topPicks: goodPlays,
+    topWatchlist: watchPlays,
+    modelTeamRecords: records
+  };
+}
+window.v219BuildContext = v219BuildContext;
+
+function v219SystemPrompt(ctxObj){
+  return [
+    'You are Ask Verdict, the sharp sports-betting assistant built inside Verdict.',
+    'CRITICAL GROUNDING RULES (NEVER VIOLATE):',
+    '1. Use ONLY numbers, DraftKings odds, lines, records, injuries, win probabilities, edges, and stats explicitly present in VERDICT_LIVE_CONTEXT below.',
+    '2. NEVER invent or estimate stats, Usage%, line moves, injuries, goalie/QB news, or records from memory.',
+    '3. If a requested player, game, or stat is missing or null in VERDICT_LIVE_CONTEXT, say plainly "No data on today\'s board for that" or "No data available for [field]".',
+    '4. Strictly keep each team\'s stats, injuries, and leaders tied ONLY to that exact team/game. Never mix players or injuries from another matchup.',
+    '5. Player Props are currently PAUSED (shadow-only). Never present a player prop as an active Pick.',
+    '6. Verdict uses DraftKings as the grading line, American odds, and a hard -250 floor. Never force picks when the board is quiet.',
+    '7. Keep answers concise, capper-style plain English with clear bullets.',
+    '',
+    'VERDICT_LIVE_CONTEXT:',
+    JSON.stringify(ctxObj)
+  ].join('\n');
+}
+
+/* ---------- 4) Health / Models Check & Streaming Chat ---------- */
+async function v219GetToken(){
+  if (V219.aiBaseOverride && V219._testToken) return V219._testToken;
+  if (typeof AUTH === 'undefined' || !AUTH.user || typeof AUTH.user.getIdToken !== 'function') return '';
+  try{ return await AUTH.user.getIdToken(); }catch(e){ return ''; }
+}
+
+async function v219RefreshStatus(force){
+  if (V219.status.checking) return V219.status;
+  if (!force && V219.status.checkedAt && Date.now() - V219.status.checkedAt < 25000) return V219.status;
+  const base = v219AiBase();
+  const tok = await v219GetToken();
+  if (!base || !tok){
+    V219.status = { checkedAt: Date.now(), checking: false, configured: null, online: false, models: [], error: tok ? 'Backend URL unavailable' : 'Sign in required' };
+    return V219.status;
+  }
+  V219.status.checking = true;
+  if (typeof ui !== 'undefined' && ui.tab === 'ask') v219RenderStatusBadge();
+  try{
+    const r = await fetch(`${base}/ai/models`, {
+      headers: { 'Authorization': 'Bearer ' + tok },
+      cache: 'no-store'
+    });
+    const d = await r.json().catch(() => null);
+    if (!r.ok || !d){
+      V219.status = { checkedAt: Date.now(), checking: false, configured: false, online: false, models: [], error: (d && d.error) || `HTTP ${r.status}` };
+    } else {
+      V219.status = {
+        checkedAt: Date.now(),
+        checking: false,
+        configured: !!d.configured,
+        online: !!d.online,
+        models: Array.isArray(d.models) ? d.models : [],
+        error: d.error || ''
+      };
+    }
+  }catch(e){
+    V219.status = { checkedAt: Date.now(), checking: false, configured: null, online: false, models: [], error: 'Could not reach AI backend.' };
+  }
+  if (typeof ui !== 'undefined' && ui.tab === 'ask') v219RenderStatusBadge();
+  return V219.status;
+}
+
+function v219StopStream(){
+  if (V219.abortCtrl){
+    try{ V219.abortCtrl.abort(); }catch(e){}
+    V219.abortCtrl = null;
+  }
+  if (V219.streaming){
+    V219.streaming = false;
+    if (V219.streamText.trim()){
+      V219.history.push({
+        role: 'assistant',
+        content: V219.streamText,
+        thinking: V219.streamThink || '',
+        model: v219ModeObj().model,
+        at: Date.now()
+      });
+      v219SaveHistory();
+    }
+    V219.streamText = '';
+    V219.streamThink = '';
+    v219RenderAsk();
+  }
+}
+
+async function v219SendPrompt(rawText){
+  const q = String(rawText || '').trim();
+  if (!q || V219.streaming) return;
+  const tok = await v219GetToken();
+  const base = v219AiBase();
+  if (!tok){
+    V219.lastError = 'Please sign in first to use Ask Verdict.';
+    v219RenderAsk();
+    return;
+  }
+  if (!base){
+    V219.lastError = 'AI backend URL is not configured.';
+    v219RenderAsk();
+    return;
+  }
+
+  V219.lastError = '';
+  const mode = v219ModeObj();
+  const ctxObj = v219BuildContext(q, V219.focusPlayId);
+  const sysMsg = { role: 'system', content: v219SystemPrompt(ctxObj) };
+  const prior = (V219.history || []).slice(-10).map(m => ({ role: m.role, content: m.content }));
+
+  V219.history.push({ role: 'user', content: q, at: Date.now() });
+  v219SaveHistory();
+
+  V219.streaming = true;
+  V219.streamText = '';
+  V219.streamThink = '';
+  const ac = new AbortController();
+  V219.abortCtrl = ac;
+  v219RenderAsk();
+
+  const payload = {
+    model: mode.model,
+    stream: true,
+    messages: [sysMsg, ...prior, { role: 'user', content: q }],
+    options: { temperature: 0.2, num_predict: 1200 }
+  };
+
+  try{
+    const resp = await fetch(`${base}/ai/chat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer ' + tok
+      },
+      body: JSON.stringify(payload),
+      signal: ac.signal
+    });
+
+    if (!resp.ok){
+      const errData = await resp.json().catch(() => null);
+      throw new Error((errData && errData.error) || `Request failed (HTTP ${resp.status})`);
+    }
+    if (!resp.body) throw new Error('Empty streaming response from server.');
+
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    let gotAny = false;
+
+    while (true){
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop() || '';
+      for (let line of lines){
+        line = line.trim();
+        if (!line) continue;
+        if (line.startsWith('data:')) line = line.slice(5).trim();
+        if (line === '[DONE]') continue;
+        let obj = null;
+        try{ obj = JSON.parse(line); }catch(e){ continue; }
+        if (obj.error) throw new Error(String(obj.error));
+        if (obj.message){
+          if (obj.message.thinking) V219.streamThink += obj.message.thinking;
+          if (obj.message.content){
+            V219.streamText += obj.message.content;
+            gotAny = true;
+          }
+        } else if (typeof obj.response === 'string'){
+          V219.streamText += obj.response;
+          gotAny = true;
+        }
+      }
+      v219PatchStreamingBubble();
+    }
+    if (buf.trim()){
+      try{
+        const obj = JSON.parse(buf.trim().replace(/^data:\s*/, ''));
+        if (obj && obj.message && obj.message.content){ V219.streamText += obj.message.content; gotAny = true; }
+      }catch(e){}
+    }
+
+    const finalTxt = V219.streamText.trim() || (gotAny ? '' : 'No response tokens received from the model.');
+    V219.history.push({
+      role: 'assistant',
+      content: finalTxt,
+      thinking: V219.streamThink.trim(),
+      model: mode.model,
+      at: Date.now()
+    });
+    v219SaveHistory();
+    V219.status.online = true;
+  }catch(err){
+    if (err && err.name === 'AbortError'){
+      if (V219.streamText.trim()){
+        V219.history.push({ role: 'assistant', content: V219.streamText.trim(), thinking: V219.streamThink.trim(), model: mode.model, at: Date.now() });
+        v219SaveHistory();
+      }
+    } else {
+      V219.lastError = String((err && err.message) || err || 'Failed to get AI response.');
+      if (/unreachable|offline|tunnel/i.test(V219.lastError)) V219.status.online = false;
+    }
+  }finally{
+    V219.streaming = false;
+    V219.streamText = '';
+    V219.streamThink = '';
+    V219.abortCtrl = null;
+    v219RenderAsk();
+  }
+}
+
+/* ---------- 5) Safe Markdown-Lite Formatter & UI Rendering ---------- */
+function v219Esc(s){
+  return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+function v219FormatMd(raw){
+  const lines = v219Esc(raw || '').split('\n');
+  let html = '';
+  let inUl = false;
+  const inline = s => s
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
+  for (const line of lines){
+    const m = /^[-*]\s+(.*)$/.exec(line.trim());
+    if (m){
+      if (!inUl){ html += '<ul>'; inUl = true; }
+      html += `<li>${inline(m[1])}</li>`;
+    } else {
+      if (inUl){ html += '</ul>'; inUl = false; }
+      if (line.trim()) html += `<div>${inline(line)}</div>`;
+      else html += '<div style="height:6px"></div>';
+    }
+  }
+  if (inUl) html += '</ul>';
+  return html;
+}
+
+function v219StatusBadgeHTML(){
+  const signedIn = (typeof AUTH !== 'undefined' && !!AUTH.user) || !!(V219.aiBaseOverride && V219._testToken);
+  if (!signedIn) return '<span class="v219-stat off"><span class="sdot"></span>Sign in required</span>';
+  const st = V219.status;
+  if (st.checking) return '<span class="v219-stat"><span class="sdot"></span>Checking VPS…</span>';
+  if (st.online){
+    const avail = (st.models || []).filter(m => m.available).length || 3;
+    return `<span class="v219-stat ok"><span class="sdot"></span>Online · ${avail} models</span>`;
+  }
+  if (st.configured === false) return '<span class="v219-stat off"><span class="sdot"></span>Proxy not configured</span>';
+  return '<span class="v219-stat off"><span class="sdot"></span>Offline</span>';
+}
+function v219RenderStatusBadge(){
+  const host = document.getElementById('v219StatusHost');
+  if (host) host.innerHTML = v219StatusBadgeHTML();
+}
+
+function v219PatchStreamingBubble(){
+  const b = document.getElementById('v219StreamContent');
+  if (b){
+    b.innerHTML = v219FormatMd(V219.streamText || 'Thinking…');
+    const chat = document.getElementById('v219Chat');
+    if (chat) chat.scrollTop = chat.scrollHeight;
+  }
+  const th = document.getElementById('v219StreamThink');
+  if (th){
+    if (V219.streamThink){
+      th.hidden = false;
+      const pre = th.querySelector('pre');
+      if (pre) pre.textContent = V219.streamThink;
+    }
+  }
+}
+
+function v219FocusLabel(){
+  if (!V219.focusPlayId) return '';
+  try{
+    const pl = (typeof plays !== 'undefined' && plays.find(x => x && x.id === V219.focusPlayId))
+      || (typeof props !== 'undefined' && props.find(x => x && x.id === V219.focusPlayId))
+      || (typeof parlays !== 'undefined' && parlays.find(x => x && x.id === V219.focusPlayId));
+    if (pl) return pl.label || pl.playerName || 'Focused play';
+  }catch(e){}
+  return '';
+}
+
+function v219RenderAsk(){
+  const v = document.getElementById('view');
+  if (!v) return;
+  const signedIn = (typeof AUTH !== 'undefined' && !!AUTH.user) || !!(V219.aiBaseOverride && V219._testToken);
+  if (signedIn && !V219.status.checkedAt && !V219.status.checking){
+    setTimeout(() => v219RefreshStatus(false), 0);
+  }
+  const focusLab = v219FocusLabel();
+  const gN = typeof games !== 'undefined' && Array.isArray(games) ? games.length : 0;
+  const pN = typeof plays !== 'undefined' && Array.isArray(plays) ? plays.filter(p => p && p.verdict === 'good').length : 0;
+
+  const modesHtml = V219_MODES.map(m => {
+    const availEntry = (V219.status.models || []).find(x => x.id === m.model);
+    const unavailable = V219.status.online && availEntry && availEntry.available === false;
+    return `<button type="button" class="v219-mbtn${V219.mode===m.id?' on':''}" data-v219-mode="${m.id}">
+      <span class="mlab">${v219Esc(m.badge)}${unavailable ? ' (missing)' : ''}</span>
+      <span class="mhint">${v219Esc(m.hint)}</span>
+    </button>`;
+  }).join('');
+
+  if (!signedIn){
+    v.innerHTML = `<div class="v219-wrap">
+      <div class="v219-head">
+        <div class="v219-top">
+          <div class="v219-title"><h2>🤖 Ask Verdict</h2><span class="v219-sub">Self-hosted Ollama · Grounded in live board data</span></div>
+          <span id="v219StatusHost">${v219StatusBadgeHTML()}</span>
+        </div>
+      </div>
+      <div class="v219-authgate">
+        <div style="font-size:15px;font-weight:700">Sign in to use Ask Verdict</div>
+        <div class="mut" style="font-size:13px;max-width:420px">Your Verdict account protects the VPS AI proxy with per-user authentication and rate limits so your GPU stays fast and private.</div>
+        <button type="button" class="btn primary" id="v219SignInBtn">Sign in</button>
+      </div>
+    </div>`;
+    return;
+  }
+
+  const msgsHtml = (V219.history || []).map(m => {
+    const cls = m.role === 'user' ? 'user' : 'assistant';
+    const meta = m.role === 'user' ? 'You' : `Ask Verdict · ${v219Esc(m.model || 'qwen3.5:9b')}`;
+    const thinkHtml = (m.role === 'assistant' && m.thinking)
+      ? `<details class="v219-think"><summary>Reasoning trace</summary><pre>${v219Esc(m.thinking)}</pre></details>`
+      : '';
+    return `<div class="v219-msg ${cls}">
+      <div class="v219-mmeta">${meta}</div>
+      <div class="v219-bubble">${thinkHtml}${v219FormatMd(m.content)}</div>
+    </div>`;
+  }).join('');
+
+  const streamHtml = V219.streaming ? `<div class="v219-msg assistant">
+    <div class="v219-mmeta">Ask Verdict · ${v219Esc(v219ModeObj().model)} · streaming…</div>
+    <div class="v219-bubble">
+      <details class="v219-think" id="v219StreamThink"${V219.streamThink ? '' : ' hidden'}><summary>Reasoning…</summary><pre>${v219Esc(V219.streamThink)}</pre></details>
+      <div id="v219StreamContent">${v219FormatMd(V219.streamText || 'Thinking…')}</div>
+    </div>
+  </div>` : '';
+
+  const emptyHtml = (!msgsHtml && !streamHtml) ? `<div class="v219-empty">
+    <b>Ask anything about today's slate, odds, injuries, or model records.</b><br>
+    Answers use only live Verdict board data — no guessed stats or invented odds.
+  </div>` : '';
+
+  const errHtml = V219.lastError ? `<div class="v219-err">
+    <span>${v219Esc(V219.lastError)}</span>
+    <span style="display:flex;gap:6px">
+      ${V219.mode !== 'fast' ? '<button type="button" class="btn sm" id="v219FallbackFast">Switch to Fast (9B)</button>' : ''}
+      <button type="button" class="btn sm" id="v219RetryStatus">Check status</button>
+    </span>
+  </div>` : '';
+
+  v.innerHTML = `<div class="v219-wrap">
+    <div class="v219-head">
+      <div class="v219-top">
+        <div class="v219-title">
+          <h2>🤖 Ask Verdict</h2>
+          <span class="v219-sub">${gN} games · ${pN} Picks loaded</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          <span id="v219StatusHost">${v219StatusBadgeHTML()}</span>
+          <button type="button" class="btn sm" id="v219RefreshAi" title="Refresh AI server status">↻</button>
+          <button type="button" class="btn sm" id="v219ClearChat">New chat</button>
+        </div>
+      </div>
+      <div class="v219-modes" role="group" aria-label="AI reasoning mode">${modesHtml}</div>
+      <div class="v219-ctxbar">
+        <span>${focusLab ? `<span class="v219-ctxpill">Focused: ${v219Esc(focusLab)} <button type="button" id="v219ClearFocus" aria-label="Clear focused play">×</button></span>` : 'Live board context auto-attached on every turn.'}</span>
+      </div>
+      <div class="v219-prompts">
+        <button type="button" class="v219-qchip" data-v219-q="What are the strongest Picks on today's board and why?">Best Picks today</button>
+        <button type="button" class="v219-qchip" data-v219-q="Summarize key injuries and rest edges across today's games.">Injuries &amp; rest</button>
+        <button type="button" class="v219-qchip" data-v219-q="How are the Specialist models and Coordinator performing right now?">Model records</button>
+        <button type="button" class="v219-qchip" data-v219-q="Which Watchlist plays are closest to becoming Picks?">Closest Watchlist</button>
+      </div>
+    </div>
+
+    ${errHtml}
+
+    <div class="v219-chat" id="v219Chat" aria-live="polite">
+      ${emptyHtml}${msgsHtml}${streamHtml}
+    </div>
+
+    <div class="v219-compose">
+      <textarea id="v219Input" rows="1" placeholder="Ask about a game, pick, odds, injuries, or model record…" ${V219.streaming ? 'disabled' : ''}></textarea>
+      <div class="v219-actions">
+        ${V219.streaming
+          ? '<button type="button" class="btn bad" id="v219StopBtn">Stop</button>'
+          : '<button type="button" class="btn primary" id="v219SendBtn">Send</button>'}
+      </div>
+    </div>
+  </div>`;
+
+  const chat = document.getElementById('v219Chat');
+  if (chat) chat.scrollTop = chat.scrollHeight;
+}
+
+/* ---------- 6) Settings Panel (Status + Admin VPS Config) ---------- */
+function v219InjectSettingsCard(){
+  if (typeof ui === 'undefined' || ui.tab !== 'settings') return;
+  const view = document.getElementById('view');
+  if (!view || document.getElementById('v219AiSettings')) return;
+  const isAdm = (typeof isAdminUser === 'function' && isAdminUser()) || false;
+  const box = document.createElement('div');
+  box.id = 'v219AiSettings';
+  box.className = 'v219-setcard';
+  box.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+      <div>
+        <div style="font-weight:750;font-size:15px">🤖 Ask Verdict AI (Self-Hosted Ollama)</div>
+        <div class="mut" style="font-size:12px">Default mode: Fast (qwen3.5:9b) · Advanced (gpt-oss:20b) · Deep (qwen3.5:27b)</div>
+      </div>
+      <div style="display:flex;gap:6px;align-items:center">
+        <span id="v219SetStatus">${v219StatusBadgeHTML()}</span>
+        <button type="button" class="btn sm" id="v219SetTestBtn">Test AI</button>
+      </div>
+    </div>
+    ${isAdm ? `
+    <div class="mut" style="font-size:12px">Admin setup: paste the HTTPS Tunnel URL and Proxy Secret printed by <code>start-verdict-ai.ps1</code> on your VPS.</div>
+    <div class="v219-setrow">
+      <input type="url" id="v219CfgUrl" placeholder="https://xxxx.trycloudflare.com" autocomplete="off">
+      <input type="password" id="v219CfgSecret" placeholder="VPS Proxy Secret (min 16 chars)" autocomplete="new-password">
+    </div>
+    <div class="v219-setrow">
+      <button type="button" class="btn primary sm" id="v219CfgSaveBtn">Save AI Config</button>
+      <button type="button" class="btn sm" id="v219CopyRegBtn">Copy VPS Auto-Register URL</button>
+      <span class="mut" id="v219CfgMsg" style="font-size:12px"></span>
+    </div>` : ''}
+  `;
+  view.appendChild(box);
+  if (isAdm) v219LoadAdminCfg();
+}
+
+async function v219LoadAdminCfg(){
+  const tok = await v219GetToken();
+  const base = v219AiBase();
+  if (!tok || !base) return;
+  try{
+    const r = await fetch(`${base}/ai/config`, { headers: { 'Authorization': 'Bearer ' + tok }, cache: 'no-store' });
+    const d = await r.json().catch(() => null);
+    if (d && d.ok){
+      const uEl = document.getElementById('v219CfgUrl');
+      const mEl = document.getElementById('v219CfgMsg');
+      if (uEl && d.url && !uEl.value) uEl.value = d.url;
+      if (mEl) mEl.textContent = d.configured ? 'Proxy configured' + (d.hasSecret ? ' (secret saved)' : '') : 'Not configured yet';
+    }
+  }catch(e){}
+}
+
+async function v219SaveAdminCfg(){
+  const tok = await v219GetToken();
+  const base = v219AiBase();
+  const mEl = document.getElementById('v219CfgMsg');
+  if (!tok || !base) return;
+  const url = (document.getElementById('v219CfgUrl')?.value || '').trim();
+  const secret = (document.getElementById('v219CfgSecret')?.value || '').trim();
+  const body = {};
+  if (url) body.url = url;
+  if (secret) body.secret = secret;
+  if (!Object.keys(body).length){
+    if (mEl) mEl.textContent = 'Enter a Tunnel URL and/or Proxy Secret.';
+    return;
+  }
+  if (mEl) mEl.textContent = 'Saving…';
+  try{
+    const r = await fetch(`${base}/ai/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + tok },
+      body: JSON.stringify(body)
+    });
+    const d = await r.json().catch(() => null);
+    if (!r.ok || !d || !d.ok){
+      if (mEl) mEl.textContent = (d && d.err) || `Error HTTP ${r.status}`;
+      return;
+    }
+    const sEl = document.getElementById('v219CfgSecret');
+    if (sEl) sEl.value = '';
+    if (mEl) mEl.textContent = 'Saved! Testing connection…';
+    await v219RefreshStatus(true);
+    const stEl = document.getElementById('v219SetStatus');
+    if (stEl) stEl.innerHTML = v219StatusBadgeHTML();
+    if (mEl) mEl.textContent = V219.status.online ? 'Connected & online!' : ('Saved. Status: ' + (V219.status.error || 'offline'));
+  }catch(e){
+    if (mEl) mEl.textContent = 'Save failed.';
+  }
+}
+
+/* ---------- 7) Hook Existing App Lifecycle Cleanly ---------- */
+if (typeof updateFilterChrome === 'function'){
+  const baseUFC = updateFilterChrome;
+  updateFilterChrome = function(){
+    const r = baseUFC.apply(this, arguments);
+    if (typeof ui !== 'undefined' && ui.tab === 'ask'){
+      const ht = document.getElementById('headTools'); if (ht) ht.hidden = true;
+      const fb = document.getElementById('filterBar'); if (fb) fb.hidden = true;
+      const sb = document.getElementById('tabSubbar'); if (sb) sb.hidden = true;
+    }
+    return r;
+  };
+}
+if (typeof syncTabChrome === 'function'){
+  const baseSTC = syncTabChrome;
+  syncTabChrome = function(){
+    const r = baseSTC.apply(this, arguments);
+    v219EnsureNav();
+    const isAsk = typeof ui !== 'undefined' && ui.tab === 'ask';
+    document.querySelectorAll('#tabs [data-tab="ask"], #bottomNav [data-tab="ask"]').forEach(el => {
+      el.classList.toggle('on', isAsk);
+    });
+    if (isAsk){
+      const bm = document.getElementById('btnMore');
+      if (bm) bm.classList.remove('on');
+    }
+    return r;
+  };
+}
+if (typeof render === 'function'){
+  const baseRender = render;
+  render = function(){
+    if (typeof ui !== 'undefined' && ui.tab === 'ask'){
+      try{ if (typeof renderChips === 'function') renderChips(); }catch(e){}
+      try{ if (typeof updateFilterChrome === 'function') updateFilterChrome(); }catch(e){}
+      try{ if (typeof syncTabChrome === 'function') syncTabChrome(); }catch(e){}
+      v219RenderAsk();
+      return;
+    }
+    const r = baseRender.apply(this, arguments);
+    if (typeof ui !== 'undefined' && ui.tab === 'settings') v219InjectSettingsCard();
+    return r;
+  };
+}
+if (typeof softRender === 'function'){
+  const baseSoft = softRender;
+  softRender = function(){
+    if (typeof ui !== 'undefined' && ui.tab === 'ask'){
+      v219RenderStatusBadge();
+      return;
+    }
+    return baseSoft.apply(this, arguments);
+  };
+}
+if (typeof renderSettings === 'function'){
+  const baseRS = renderSettings;
+  renderSettings = function(){
+    const r = baseRS.apply(this, arguments);
+    v219InjectSettingsCard();
+    return r;
+  };
+}
+if (typeof v166FillBody === 'function'){
+  const baseV166Fill = v166FillBody;
+  v166FillBody = function(p){
+    const r = baseV166Fill.apply(this, arguments);
+    try{
+      const head = document.querySelector('#v166Modal .v166-head .card');
+      if (head && p && p.id && !head.querySelector('.v219-ask-btn')){
+        const row = document.createElement('div');
+        row.style.cssText = 'margin-top:8px;display:flex;justify-content:flex-end';
+        row.innerHTML = `<button type="button" class="v219-ask-btn" data-v219-askid="${v219Esc(p.id)}">🤖 Ask Verdict about this play</button>`;
+        head.appendChild(row);
+      }
+    }catch(e){}
+    return r;
+  };
+}
+
+/* ---------- 8) Delegated UI Event Listeners ---------- */
+document.addEventListener('click', e => {
+  const t = e.target;
+  if (!t || !t.closest) return;
+
+  const askCardBtn = t.closest('[data-v219-askid]');
+  if (askCardBtn){
+    e.preventDefault();
+    V219.focusPlayId = askCardBtn.getAttribute('data-v219-askid') || null;
+    try{ if (typeof v166Close === 'function') v166Close(); }catch(err){}
+    if (typeof setTab === 'function') setTab('ask');
+    if (typeof render === 'function') render();
+    window.scrollTo({ top: 0 });
+    return;
+  }
+
+  const mBtn = t.closest('[data-v219-mode]');
+  if (mBtn){ v219SetMode(mBtn.getAttribute('data-v219-mode')); return; }
+
+  const qChip = t.closest('[data-v219-q]');
+  if (qChip){ v219SendPrompt(qChip.getAttribute('data-v219-q')); return; }
+
+  if (t.closest('#v219SendBtn')){
+    const inp = document.getElementById('v219Input');
+    v219SendPrompt(inp ? inp.value : '');
+    return;
+  }
+  if (t.closest('#v219StopBtn')){ v219StopStream(); return; }
+  if (t.closest('#v219ClearChat')){
+    v219StopStream();
+    V219.history = [];
+    V219.lastError = '';
+    v219SaveHistory();
+    v219RenderAsk();
+    return;
+  }
+  if (t.closest('#v219ClearFocus')){
+    V219.focusPlayId = null;
+    v219RenderAsk();
+    return;
+  }
+  if (t.closest('#v219RefreshAi') || t.closest('#v219RetryStatus')){
+    v219RefreshStatus(true).then(() => { if (ui && ui.tab === 'ask') v219RenderAsk(); });
+    return;
+  }
+  if (t.closest('#v219FallbackFast')){
+    V219.lastError = '';
+    v219SetMode('fast');
+    return;
+  }
+  if (t.closest('#v219SignInBtn')){
+    if (typeof openAuthModal === 'function') openAuthModal('signin');
+    else if (typeof setTab === 'function'){ setTab('settings'); if (typeof render === 'function') render(); }
+    return;
+  }
+  if (t.closest('#v219SetTestBtn')){
+    v219RefreshStatus(true).then(() => {
+      const el = document.getElementById('v219SetStatus');
+      if (el) el.innerHTML = v219StatusBadgeHTML();
+    });
+    return;
+  }
+  if (t.closest('#v219CfgSaveBtn')){ v219SaveAdminCfg(); return; }
+  if (t.closest('#v219CopyRegBtn')){
+    const regUrl = v219AiBase() + '/ai/register';
+    if (navigator.clipboard && navigator.clipboard.writeText){
+      navigator.clipboard.writeText(regUrl).then(() => { if (typeof toast === 'function') toast('Auto-register URL copied'); }).catch(() => {});
+    }
+    return;
+  }
+});
+
+document.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey && e.target && e.target.id === 'v219Input'){
+    e.preventDefault();
+    v219SendPrompt(e.target.value);
+  }
+});
 </script>
 </body>
 </html>
