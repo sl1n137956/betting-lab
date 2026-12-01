@@ -53385,6 +53385,835 @@ window.addEventListener('keydown', e => {
     v219SendPrompt(e.target.value);
   }
 }, true);
+/* ===== v225: Ambient AI Across Verdict (t463u, t463s2416) =====
+   1) Live AI Take + Natural Breakdown Commentary in every Pick Popup (single cached qwen3.5:9b stream)
+   2) Collapsible Daily AI Slate Brief at the top of the Picks board (cached by board fingerprint)
+   3) Smart clickable Follow-Up chips after every Verdict chat reply (zero extra API calls + grounded fallbacks)
+   - Strictly grounded in Verdict's live odds/stats/injuries/records (never fabricates data).
+   - Smart localStorage + memory caching + abort-on-close so Verdict stays fast and respects GPU/rate limits.
+   ===== */
+APP_BUILD = 225;
+if (typeof V160 !== 'undefined') V160.VER = 225;
+
+const V225_CACHE_LS = 'bl_v225_ai_cache_v1';
+const V225_BRIEF_OPEN_LS = 'bl_v225_brief_open_v1';
+const V225_TTL_MS = 25 * 60 * 1000;
+
+const V225 = window.V225 = {
+  mem: new Map(),
+  briefOpen: (function(){ try{ const v = localStorage.getItem(V225_BRIEF_OPEN_LS); return v === null ? true : v === '1'; }catch(e){ return true; } })(),
+  briefState: { key: '', loading: false, text: '', error: '', ts: 0, abortCtrl: null },
+  popupState: { id: '', key: '', loading: false, text: '', error: '', ts: 0, abortCtrl: null },
+  lastCtx: null
+};
+
+/* ---------- 1) Styles (Blue Verdict Theme, ZERO Dashed Borders, 390px + 1280px) ---------- */
+(function v225InjectCss(){
+  if (document.getElementById('v225Styles')) return;
+  const st = document.createElement('style');
+  st.id = 'v225Styles';
+  st.textContent = `
+.v225-brief[hidden],.v225-courtai[hidden],.v225-ibtn[hidden]{display:none!important}
+.v225-brief{
+  margin:0 0 14px;
+  padding:12px 15px;
+  border-radius:16px;
+  background:linear-gradient(135deg,rgba(23,41,74,.92),rgba(12,22,42,.95));
+  border:1px solid rgba(96,165,250,.28);
+  box-shadow:0 10px 28px -16px rgba(0,0,0,.75);
+}
+.v225-brief-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.v225-brief-title{display:flex;align-items:center;gap:8px;font-size:14px;font-weight:750;color:#eff6ff}
+.v225-chip{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:650;background:rgba(37,99,235,.22);border:1px solid rgba(96,165,250,.3);color:#bfdbfe}
+.v225-chip.live{background:rgba(20,83,45,.28);border-color:rgba(34,197,94,.35);color:#86efac}
+.v225-brief-acts{display:flex;align-items:center;gap:6px}
+.v225-ibtn{min-height:28px;padding:3px 9px;border-radius:999px;border:1px solid rgba(96,165,250,.26);background:rgba(15,27,48,.82);color:#cbd5e1;font-size:11.5px;font-weight:650;cursor:pointer;display:inline-flex;align-items:center;gap:4px}
+.v225-ibtn:hover{background:#1d3358;border-color:rgba(96,165,250,.5);color:#fff}
+.v225-brief-body{margin-top:10px;padding-top:10px;border-top:1px solid rgba(59,122,235,.16);font-size:13.5px;line-height:1.55;color:#e2e8f0;word-break:break-word;overflow-wrap:anywhere}
+.v225-brief-body ul{margin:4px 0 0 18px;padding:0}
+.v225-brief-body li{margin:3px 0}
+
+.v225-pickai{
+  margin:12px 0 4px;
+  padding:12px 14px;
+  border-radius:14px;
+  background:linear-gradient(135deg,rgba(24,44,79,.85),rgba(13,24,46,.92));
+  border:1px solid rgba(96,165,250,.3);
+}
+.v225-pickai-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+.v225-pickai-title{display:flex;align-items:center;gap:7px;font-size:13.5px;font-weight:750;color:#eff6ff}
+.v225-pickai-body{font-size:13.5px;line-height:1.55;color:#e2e8f0;display:flex;flex-direction:column;gap:7px;word-break:break-word;overflow-wrap:anywhere}
+.v225-case b,.v225-risk b{color:#93c5fd;font-weight:700}
+.v225-risk{padding:7px 10px;border-radius:10px;background:rgba(15,23,42,.65);border:1px solid rgba(96,165,250,.18);font-size:13px;color:#cbd5e1}
+
+.v225-courtai{
+  margin:0 0 10px;
+  padding:10px 12px;
+  border-radius:11px;
+  background:rgba(29,78,216,.14);
+  border:1px solid rgba(96,165,250,.28);
+  font-size:13px;
+  line-height:1.5;
+  color:#e2e8f0;
+}
+.v225-courtai .v225-clab{font-size:11px;font-weight:750;text-transform:uppercase;letter-spacing:.04em;color:#93c5fd;margin-bottom:4px}
+
+.v225-followups{
+  display:flex;
+  flex-wrap:wrap;
+  gap:6px;
+  margin-top:10px;
+}
+.v225-fchip{
+  border:1px solid rgba(96,165,250,.3);
+  background:rgba(19,35,64,.82);
+  color:#dbeafe;
+  border-radius:999px;
+  padding:5px 11px;
+  font-size:12px;
+  font-weight:600;
+  cursor:pointer;
+  text-align:left;
+  line-height:1.3;
+  transition:background .15s,border-color .15s,color .15s;
+}
+.v225-fchip:hover{background:#1d4ed8;border-color:#93c5fd;color:#fff}
+.v225-pulse{color:#93c5fd;font-size:12.5px}
+@media (max-width:600px){
+  .v225-brief{padding:11px 12px}
+  .v225-pickai{padding:11px 12px}
+  .v225-fchip{font-size:11.5px;padding:5px 10px}
+}
+`;
+  document.head.appendChild(st);
+})();
+
+/* ---------- 2) Cache & Shared Grounded Streamer (qwen3.5:9b) ---------- */
+function v225ReadCache(key){
+  if (!key) return null;
+  const now = Date.now();
+  const m = V225.mem.get(key);
+  if (m && now - m.at < V225_TTL_MS) return m.text;
+  try{
+    const raw = JSON.parse(localStorage.getItem(V225_CACHE_LS) || '{}');
+    const hit = raw && raw[key];
+    if (hit && hit.text && now - (+hit.at || 0) < V225_TTL_MS){
+      V225.mem.set(key, hit);
+      return hit.text;
+    }
+  }catch(e){}
+  return null;
+}
+
+function v225WriteCache(key, text){
+  if (!key || !text) return;
+  const rec = { text: String(text), at: Date.now() };
+  V225.mem.set(key, rec);
+  try{
+    const raw = JSON.parse(localStorage.getItem(V225_CACHE_LS) || '{}') || {};
+    const now = Date.now();
+    for (const k of Object.keys(raw)){
+      if (!raw[k] || now - (+raw[k].at || 0) >= V225_TTL_MS) delete raw[k];
+    }
+    const keys = Object.keys(raw);
+    if (keys.length >= 36){
+      keys.sort((a, b) => (raw[a].at || 0) - (raw[b].at || 0));
+      for (let i = 0; i < keys.length - 35; i++) delete raw[keys[i]];
+    }
+    raw[key] = rec;
+    localStorage.setItem(V225_CACHE_LS, JSON.stringify(raw));
+  }catch(e){}
+}
+
+async function v225StreamAmbient({ sysText, userText, cacheKey, force, signal, numPredict, onChunk, onDone, onError }){
+  if (!force && cacheKey){
+    const hit = v225ReadCache(cacheKey);
+    if (hit){
+      onDone && onDone(hit, true);
+      return { cached: true, text: hit };
+    }
+  }
+  const tok = typeof v219GetToken === 'function' ? await v219GetToken() : '';
+  const base = typeof v219AiBase === 'function' ? v219AiBase() : '';
+  if (!tok || !base){
+    onError && onError('auth');
+    return { fallback: 'auth' };
+  }
+
+  let outText = '';
+  try{
+    const resp = await fetch(`${base}/ai/chat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer ' + tok
+      },
+      body: JSON.stringify({
+        model: 'qwen3.5:9b',
+        stream: true,
+        messages: [
+          { role: 'system', content: String(sysText || '').slice(0, 32000) },
+          { role: 'user', content: String(userText || '').slice(0, 2000) }
+        ],
+        options: { temperature: 0.2, num_predict: numPredict || 320 }
+      }),
+      signal
+    });
+    if (!resp.ok){
+      const errD = await resp.json().catch(() => null);
+      throw new Error((errD && errD.error) || `HTTP ${resp.status}`);
+    }
+    if (!resp.body) throw new Error('Empty stream');
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    while (true){
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop() || '';
+      for (let line of lines){
+        line = line.trim();
+        if (!line) continue;
+        if (line.startsWith('data:')) line = line.slice(5).trim();
+        if (line === '[DONE]') continue;
+        let obj = null; try{ obj = JSON.parse(line); }catch(e){ continue; }
+        if (obj.error) throw new Error(String(obj.error));
+        const piece = (obj.message && typeof obj.message.content === 'string') ? obj.message.content : (typeof obj.response === 'string' ? obj.response : '');
+        if (piece){
+          outText += piece;
+          onChunk && onChunk(outText);
+        }
+      }
+    }
+    if (buf.trim()){
+      try{
+        const obj = JSON.parse(buf.trim().replace(/^data:\s*/, ''));
+        const piece = (obj && obj.message && obj.message.content) || (obj && obj.response) || '';
+        if (piece){ outText += piece; onChunk && onChunk(outText); }
+      }catch(e){}
+    }
+    const clean = outText.trim();
+    if (!clean) throw new Error('No response tokens received');
+    if (cacheKey) v225WriteCache(cacheKey, clean);
+    onDone && onDone(clean, false);
+    return { cached: false, text: clean };
+  }catch(err){
+    if (err && err.name === 'AbortError') return { aborted: true };
+    onError && onError(String((err && err.message) || err || 'AI unavailable'));
+    return { error: String((err && err.message) || err || 'AI unavailable') };
+  }
+}
+
+/* ---------- 3) Pick Popup AI Take + Natural Courtroom Breakdown (1 single call) ---------- */
+function v225PickCacheKey(p){
+  if (!p) return '';
+  const day = typeof v131Day === 'function' ? v131Day(Date.now()) : new Date().toISOString().slice(0, 10);
+  const pt = p.sd && p.sd.point != null ? p.sd.point : (p.line ?? '');
+  const px = p.sd && p.sd.best && p.sd.best.price != null ? p.sd.best.price : (p.price ?? '');
+  return `pick:${p.id}:${p.mk || p.kind || ''}:${p.side || ''}:${pt}:${px}:${day}`;
+}
+
+function v225BuildPickContext(p){
+  const allPlays = (typeof plays !== 'undefined' && Array.isArray(plays)) ? plays : [];
+  const allProps = (typeof props !== 'undefined' && Array.isArray(props)) ? props : [];
+  let gCtx = null;
+  try{ if (p.g && typeof v219SerializeGame === 'function') gCtx = v219SerializeGame(p.g, allPlays, allProps); }catch(e){}
+  let pCtx = null;
+  try{ if (p.isProp && typeof v219SerializeProp === 'function') pCtx = v219SerializeProp(p); }catch(e){}
+  let forL = [], agL = [];
+  try{
+    if (p.j){
+      forL = (p.j.forL || []).map(x => x && x.txt).filter(Boolean).slice(0, 6);
+      agL = (p.j.agL || []).map(x => x && x.txt).filter(Boolean).slice(0, 5);
+    }
+  }catch(e){}
+  return {
+    pick: {
+      id: p.id,
+      label: p.label || p.playerName || '',
+      verdict: p.verdict || '',
+      market: p.mk || p.kind || '',
+      odds: (p.sd && p.sd.best && p.sd.best.price != null) ? v219FmtOdds(p.sd.best.price) : v219FmtOdds(p.price),
+      openLine: (p.sd && p.sd.openTxt) || null,
+      modelWinPct: p.p != null ? Math.round(p.p * 1000) / 10 : null,
+      impliedPct: p.implied != null ? Math.round(p.implied * 1000) / 10 : null,
+      edgePct: p.edge != null ? Math.round(p.edge * 1000) / 10 : null,
+      reasons: (p.reasons || []).slice(0, 5),
+      caseFor: forL,
+      caseAgainst: agL
+    },
+    propDetails: pCtx,
+    game: gCtx
+  };
+}
+
+function v225ParsePickTake(raw){
+  const txt = String(raw || '').trim();
+  if (!txt) return { caseTxt: '', riskTxt: '' };
+  const mCase = txt.match(/CASE:\s*([\s\S]*?)(?=\n\s*RISK:|$)/i);
+  const mRisk = txt.match(/RISK:\s*([\s\S]*)$/i);
+  if (mCase){
+    return {
+      caseTxt: mCase[1].trim(),
+      riskTxt: mRisk ? mRisk[1].trim() : ''
+    };
+  }
+  const parts = txt.split(/\n+/).map(s => s.trim()).filter(Boolean);
+  if (parts.length >= 2) return { caseTxt: parts.slice(0, -1).join(' '), riskTxt: parts[parts.length - 1] };
+  return { caseTxt: txt, riskTxt: '' };
+}
+
+function v225PaintPickUi(){
+  const st = V225.popupState;
+  const bodyEl = document.getElementById('v225PickAiBody');
+  const chipEl = document.getElementById('v225PickAiChip');
+  const courtEl = document.getElementById('v225CourtAi');
+
+  if (chipEl){
+    if (st.loading){ chipEl.className = 'v225-chip'; chipEl.textContent = 'Streaming · 9B'; }
+    else if (st.text){ chipEl.className = 'v225-chip live'; chipEl.textContent = 'Live AI · 9B'; }
+    else if (st.error === 'auth'){ chipEl.className = 'v225-chip'; chipEl.textContent = 'Sign in'; }
+    else { chipEl.className = 'v225-chip'; chipEl.textContent = 'Rule fallback'; }
+  }
+
+  if (bodyEl){
+    if (st.text){
+      const parsed = v225ParsePickTake(st.text);
+      bodyEl.innerHTML = `<div class="v225-case"><b>The Case:</b> ${v219Esc(parsed.caseTxt)}</div>` +
+        (parsed.riskTxt ? `<div class="v225-risk"><b>Main Risk:</b> ${v219Esc(parsed.riskTxt)}</div>` : '');
+    } else if (st.loading){
+      bodyEl.innerHTML = '<span class="v225-pulse">Reading matchup, injuries &amp; line context…</span>';
+    } else if (st.error === 'auth'){
+      bodyEl.innerHTML = '<span class="mut">Sign in to stream a live AI breakdown for this play.</span>';
+    } else {
+      bodyEl.innerHTML = '<span class="mut">Live AI unavailable right now — showing rule-based breakdown below.</span>';
+    }
+  }
+
+  if (courtEl){
+    if (st.text){
+      const parsed = v225ParsePickTake(st.text);
+      courtEl.hidden = false;
+      courtEl.innerHTML = `<div class="v225-clab">✨ AI Breakdown</div><div>${v219Esc(parsed.caseTxt)}${parsed.riskTxt ? ' <b>Risk:</b> ' + v219Esc(parsed.riskTxt) : ''}</div>`;
+    } else {
+      courtEl.hidden = true;
+      courtEl.innerHTML = '';
+    }
+  }
+}
+
+function v225EnsureCourtNote(){
+  const courtDd = document.querySelector('#v166Modal details.court-dd');
+  if (!courtDd) return;
+  const courtBox = courtDd.querySelector('.court');
+  if (!courtBox) return;
+  if (!document.getElementById('v225CourtAi')){
+    const n = document.createElement('div');
+    n.id = 'v225CourtAi';
+    n.className = 'v225-courtai';
+    n.hidden = true;
+    courtBox.parentNode.insertBefore(n, courtBox);
+  }
+  v225PaintPickUi();
+}
+
+function v225RunPickAi(p, force){
+  if (!p) return;
+  const key = v225PickCacheKey(p);
+  const st = V225.popupState;
+  if (!force && st.key === key && (st.loading || st.text)) {
+    v225PaintPickUi();
+    return;
+  }
+  if (st.abortCtrl){
+    try{ st.abortCtrl.abort(); }catch(e){}
+    st.abortCtrl = null;
+  }
+  st.id = p.id;
+  st.key = key;
+  st.text = '';
+  st.error = '';
+
+  const cached = !force ? v225ReadCache(key) : null;
+  if (cached){
+    st.loading = false;
+    st.text = cached;
+    v225PaintPickUi();
+    return;
+  }
+
+  if (typeof v224IsSignedIn === 'function' && !v224IsSignedIn()){
+    st.loading = false;
+    st.error = 'auth';
+    v225PaintPickUi();
+    return;
+  }
+
+  st.loading = true;
+  const ac = new AbortController();
+  st.abortCtrl = ac;
+  v225PaintPickUi();
+
+  const ctx = v225BuildPickContext(p);
+  const sysText = [
+    'You are Verdict AI giving a crisp, sharp capper breakdown inside a pick popup.',
+    'STRICT RULES:',
+    '1. Use ONLY odds, lines, injuries, rest, form, and model factors present in PICK_CONTEXT. Never invent stats or injuries.',
+    '2. Lead with the team/player matchup case (form, rest, injuries, role) before mentioning the price/edge.',
+    '3. Output ONLY two lines in this exact format:',
+    'CASE: <2-3 concise natural sentences explaining why the model likes or watches this side>',
+    'RISK: <1-2 concise natural sentences naming the main counter-argument or uncertainty>',
+    '',
+    'PICK_CONTEXT:',
+    JSON.stringify(ctx)
+  ].join('\n');
+
+  v225StreamAmbient({
+    sysText,
+    userText: `Break down ${p.label || p.playerName || 'this play'}.`,
+    cacheKey: key,
+    force,
+    signal: ac.signal,
+    numPredict: 260,
+    onChunk: (txt) => {
+      if (V225.popupState.key !== key) return;
+      st.text = txt;
+      v225PaintPickUi();
+    },
+    onDone: (txt) => {
+      if (V225.popupState.key !== key) return;
+      st.loading = false;
+      st.abortCtrl = null;
+      st.text = txt;
+      v225PaintPickUi();
+    },
+    onError: (err) => {
+      if (V225.popupState.key !== key) return;
+      st.loading = false;
+      st.abortCtrl = null;
+      st.error = err;
+      v225PaintPickUi();
+    }
+  });
+}
+
+if (typeof v166FillBody === 'function'){
+  const baseV166Fill225 = v166FillBody;
+  v166FillBody = function(p, opts){
+    const r = baseV166Fill225.apply(this, arguments);
+    try{
+      const body = document.querySelector('#v166Modal .v166-body');
+      const head = body && body.querySelector('.v166-head');
+      if (body && head && p && p.id && !document.getElementById('v225PickAiCard')){
+        const card = document.createElement('div');
+        card.id = 'v225PickAiCard';
+        card.className = 'v225-pickai';
+        card.innerHTML = `
+          <div class="v225-pickai-head">
+            <div class="v225-pickai-title"><span>✨ Verdict AI Take</span><span class="v225-chip" id="v225PickAiChip">Live AI · 9B</span></div>
+            <div class="v225-brief-acts">
+              <button type="button" class="v225-ibtn" data-v225-refresh-pick title="Refresh AI take">↻ Refresh</button>
+            </div>
+          </div>
+          <div class="v225-pickai-body" id="v225PickAiBody"><span class="v225-pulse">Reading matchup, injuries &amp; line context…</span></div>`;
+        head.insertAdjacentElement('afterend', card);
+      }
+      v225EnsureCourtNote();
+      v225RunPickAi(p, false);
+    }catch(e){}
+    return r;
+  };
+}
+
+if (typeof fillLazyDetails === 'function'){
+  const baseFillLazy225 = fillLazyDetails;
+  fillLazyDetails = function(d){
+    const r = baseFillLazy225.apply(this, arguments);
+    try{
+      if (d && d.closest && d.closest('#v166Modal') && d.classList.contains('court-dd')){
+        v225EnsureCourtNote();
+      }
+    }catch(e){}
+    return r;
+  };
+}
+
+if (typeof v166Close === 'function'){
+  const baseV166Close225 = v166Close;
+  v166Close = function(){
+    if (V225.popupState.abortCtrl){
+      try{ V225.popupState.abortCtrl.abort(); }catch(e){}
+      V225.popupState.abortCtrl = null;
+      V225.popupState.loading = false;
+    }
+    return baseV166Close225.apply(this, arguments);
+  };
+}
+
+/* ---------- 4) Daily AI Slate Brief at top of Picks Tab ---------- */
+function v225BriefKeyAndCtx(){
+  const allGames = (typeof games !== 'undefined' && Array.isArray(games)) ? games : [];
+  const allPlays = (typeof plays !== 'undefined' && Array.isArray(plays)) ? plays : [];
+  const good = allPlays.filter(p => p && p.verdict === 'good');
+  const pod = typeof v221GetPotdContext === 'function' ? v221GetPotdContext() : { count: 0, plays: [] };
+  const day = typeof v131Day === 'function' ? v131Day(Date.now()) : new Date().toISOString().slice(0, 10);
+  const topIds = good.slice(0, 8).map(p => `${p.id}:${p.sd?.best?.price ?? ''}`).join(',');
+  const podIds = (pod.plays || []).map(x => x.pick).join(',');
+  const key = `brief:${day}:${allGames.length}:${podIds}:${topIds}`;
+
+  const topPicks = good.slice(0, 6).map(p => ({
+    league: (p.g?.league || '').toUpperCase(),
+    matchup: p.g ? `${p.g.away?.short || p.g.away?.name} @ ${p.g.home?.short || p.g.home?.name}` : null,
+    play: p.label,
+    odds: v219FmtOdds(p.sd?.best?.price),
+    openLine: p.sd?.openTxt || null,
+    move: (p.sd && p.sd.support) ? 'moving toward pick' : (p.sd && p.sd.adverse ? 'moving against' : 'steady'),
+    modelWinPct: p.p != null ? Math.round(p.p * 1000) / 10 : null,
+    edgePct: p.edge != null ? Math.round(p.edge * 1000) / 10 : null,
+    reasons: (p.reasons || []).slice(0, 3),
+    injuriesAway: (p.g?.fx?.inj?.away || []).slice(0, 4).map(x => `${x.n} (${x.st})`),
+    injuriesHome: (p.g?.fx?.inj?.home || []).slice(0, 4).map(x => `${x.n} (${x.st})`)
+  }));
+
+  return {
+    key,
+    hasSlate: allGames.length > 0 || good.length > 0,
+    ctx: {
+      day,
+      totalGames: allGames.length,
+      picksCount: good.length,
+      watchlistCount: allPlays.filter(p => p && p.verdict === 'watch').length,
+      playOfTheDay: pod,
+      topPicks
+    }
+  };
+}
+
+function v225PaintSlateBrief(){
+  const host = document.getElementById('v225SlateBrief');
+  if (!host) return;
+  const info = v225BriefKeyAndCtx();
+  const st = V225.briefState;
+  const open = !!V225.briefOpen;
+  const signedIn = typeof v224IsSignedIn === 'function' ? v224IsSignedIn() : false;
+
+  let chipCls = 'v225-chip';
+  let chipTxt = info.ctx.picksCount + ' Picks · ' + info.ctx.totalGames + ' games';
+  if (st.loading){ chipTxt = 'Streaming · 9B'; }
+  else if (st.text){ chipCls = 'v225-chip live'; chipTxt = 'Live AI · 9B'; }
+
+  let bodyHtml = '';
+  if (open){
+    if (st.text){
+      bodyHtml = typeof v219FormatMd === 'function' ? v219FormatMd(st.text) : v219Esc(st.text);
+    } else if (st.loading){
+      bodyHtml = '<span class="v225-pulse">Summarizing today\x27s board, line moves &amp; injuries…</span>';
+    } else if (!signedIn){
+      bodyHtml = '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap"><span class="mut">Sign in for a live AI summary of today\x27s Play of the Day, top Picks, and key injuries.</span><button type="button" class="v225-ibtn" id="v219SignInBtn">Sign in</button></div>';
+    } else if (!info.hasSlate){
+      bodyHtml = '<span class="mut">Waiting for today\x27s slate to finish loading…</span>';
+    } else {
+      bodyHtml = '<span class="mut">' + (st.error ? v219Esc(st.error) : 'AI Slate Brief ready when online.') + '</span>';
+    }
+  }
+
+  if (!host.querySelector('.v225-brief-head')){
+    host.innerHTML = `
+      <div class="v225-brief-head">
+        <div class="v225-brief-title"><span>✨ AI Slate Brief</span><span class="${chipCls}" id="v225BriefChip"></span></div>
+        <div class="v225-brief-acts">
+          <button type="button" class="v225-ibtn" id="v225BriefRefBtn" data-v225-refresh-brief title="Refresh Slate Brief">↻</button>
+          <button type="button" class="v225-ibtn" id="v225BriefTogBtn" data-v225-toggle-brief aria-expanded="${open ? 'true' : 'false'}"></button>
+        </div>
+      </div>
+      <div class="v225-brief-body" id="v225BriefBody"></div>`;
+  }
+
+  const chipEl = document.getElementById('v225BriefChip');
+  if (chipEl){
+    if (chipEl.className !== chipCls) chipEl.className = chipCls;
+    if (chipEl.textContent !== chipTxt) chipEl.textContent = chipTxt;
+  }
+  const refEl = document.getElementById('v225BriefRefBtn');
+  if (refEl) refEl.hidden = !(signedIn && info.hasSlate);
+  const togEl = document.getElementById('v225BriefTogBtn');
+  if (togEl){
+    const lbl = open ? 'Hide ▴' : 'Show ▾';
+    if (togEl.textContent !== lbl) togEl.textContent = lbl;
+    togEl.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+  const bodyEl = document.getElementById('v225BriefBody');
+  if (bodyEl){
+    bodyEl.hidden = !open;
+    if (open && bodyEl._v225Sig !== bodyHtml){
+      bodyEl._v225Sig = bodyHtml;
+      bodyEl.innerHTML = bodyHtml;
+    }
+  }
+}
+
+function v225SyncBriefVisibility(){
+  const host = document.getElementById('v225SlateBrief');
+  if (host) host.hidden = !(typeof ui !== 'undefined' && ui.tab === 'good');
+}
+
+function v225MaybeRunSlateBrief(force){
+  const v = document.getElementById('view');
+  if (!v || !v.parentNode) return;
+  let host = document.getElementById('v225SlateBrief');
+  if (!host){
+    host = document.createElement('div');
+    host.id = 'v225SlateBrief';
+    host.className = 'v225-brief';
+    v.parentNode.insertBefore(host, v);
+  }
+  const onGood = typeof ui !== 'undefined' && ui.tab === 'good';
+  host.hidden = !onGood;
+  if (!onGood) return;
+
+  const info = v225BriefKeyAndCtx();
+  const st = V225.briefState;
+  if (!force && st.key === info.key && (st.loading || st.text)){
+    v225PaintSlateBrief();
+    return;
+  }
+
+  if (!V225.briefOpen || !info.hasSlate || (typeof v224IsSignedIn === 'function' && !v224IsSignedIn())){
+    v225PaintSlateBrief();
+    return;
+  }
+
+  const cached = !force ? v225ReadCache(info.key) : null;
+  if (cached){
+    st.key = info.key;
+    st.loading = false;
+    st.text = cached;
+    st.error = '';
+    v225PaintSlateBrief();
+    return;
+  }
+
+  if (st.abortCtrl){
+    try{ st.abortCtrl.abort(); }catch(e){}
+  }
+  st.key = info.key;
+  st.loading = true;
+  st.text = '';
+  st.error = '';
+  const ac = new AbortController();
+  st.abortCtrl = ac;
+  v225PaintSlateBrief();
+
+  const sysText = [
+    'You are Verdict AI giving a crisp Daily Slate Brief at the top of the Picks board.',
+    'STRICT RULES:',
+    '1. Use ONLY data in SLATE_CONTEXT. Never invent picks, odds, stats, or injuries.',
+    '2. Keep it to 3-4 short, punchy bullet points covering: (a) Play of the Day status, (b) top 1-3 Picks & matchup reason, (c) notable line movement or injuries on those games.',
+    '3. If picksCount is 0, say clearly that no plays meet the criteria right now and zero picks is fine.',
+    '',
+    'SLATE_CONTEXT:',
+    JSON.stringify(info.ctx)
+  ].join('\n');
+
+  v225StreamAmbient({
+    sysText,
+    userText: 'Give me the 3-4 line Daily Slate Brief.',
+    cacheKey: info.key,
+    force,
+    signal: ac.signal,
+    numPredict: 240,
+    onChunk: (txt) => {
+      if (V225.briefState.key !== info.key) return;
+      st.text = txt;
+      v225PaintSlateBrief();
+    },
+    onDone: (txt) => {
+      if (V225.briefState.key !== info.key) return;
+      st.loading = false;
+      st.abortCtrl = null;
+      st.text = txt;
+      v225PaintSlateBrief();
+    },
+    onError: (err) => {
+      if (V225.briefState.key !== info.key) return;
+      st.loading = false;
+      st.abortCtrl = null;
+      st.error = err === 'auth' ? '' : err;
+      v225PaintSlateBrief();
+    }
+  });
+}
+
+if (typeof setTab === 'function'){
+  const baseSetTab225 = setTab;
+  setTab = function(){
+    const r = baseSetTab225.apply(this, arguments);
+    try{ v225MaybeRunSlateBrief(false); }catch(e){}
+    return r;
+  };
+}
+if (typeof render === 'function'){
+  const baseRender225 = render;
+  render = function(){
+    const r = baseRender225.apply(this, arguments);
+    try{ v225MaybeRunSlateBrief(false); }catch(e){}
+    return r;
+  };
+}
+if (typeof _baseRender === 'function'){
+  const baseBR225 = _baseRender;
+  _baseRender = function(){
+    const r = baseBR225.apply(this, arguments);
+    try{ v225MaybeRunSlateBrief(false); }catch(e){}
+    return r;
+  };
+}
+if (typeof softRender === 'function'){
+  const baseSR225 = softRender;
+  softRender = function(){
+    const r = baseSR225.apply(this, arguments);
+    try{ v225MaybeRunSlateBrief(false); }catch(e){}
+    return r;
+  };
+}
+if (typeof onAuthUser === 'function'){
+  const baseAuth225 = onAuthUser;
+  onAuthUser = async function(u){
+    const r = await baseAuth225.apply(this, arguments);
+    try{ if (u && typeof ui !== 'undefined' && ui.tab === 'good') v225MaybeRunSlateBrief(false); }catch(e){}
+    return r;
+  };
+}
+
+/* ---------- 5) Smart Follow-Up Chips in Verdict Chat (zero extra API calls) ---------- */
+function v225StripFollowups(raw){
+  const txt = String(raw || '');
+  // Strip any trailing FOLLOWUPS: line (including partial while streaming)
+  const clean = txt.replace(/\n?\s*FOLLOWUPS:[\s\S]*$/i, '').trimEnd();
+  return clean;
+}
+
+function v225ParseFollowups(raw){
+  const m = String(raw || '').match(/FOLLOWUPS:\s*(.+)$/im);
+  if (m && m[1]){
+    let arr = [];
+    const body = m[1].trim();
+    if (body.startsWith('[')){
+      try{ const p = JSON.parse(body); if (Array.isArray(p)) arr = p; }catch(e){}
+    }
+    if (!arr.length) arr = body.split('|');
+    const clean = arr.map(s => String(s || '').replace(/^["'\s-]+|["'\s]+$/g, '').trim()).filter(s => s.length >= 4 && s.length <= 68);
+    if (clean.length) return clean.slice(0, 3);
+  }
+  return [];
+}
+
+function v225FallbackFollowups(ctxObj, userQ){
+  const out = [];
+  const q = String(userQ || '').toLowerCase();
+  const mg = ctxObj && Array.isArray(ctxObj.matchedGames) ? ctxObj.matchedGames : [];
+  if (mg.length){
+    const g = mg[0];
+    const team = (g.away && (g.away.abbr || g.away.team)) || '';
+    const opp = (g.home && (g.home.abbr || g.home.team)) || '';
+    if (team && opp){
+      out.push(`Any injuries for ${team} @ ${opp}?`);
+      out.push(`What's the biggest risk on ${team} vs ${opp}?`);
+    }
+  }
+  if (!out.length && q.includes('play of the day')){
+    out.push("What are the best picks on today's board?");
+    out.push("Any big line moves today?");
+  }
+  if (out.length < 3) out.push("How's the model team doing so far?");
+  if (out.length < 3) out.push("Break down tonight's NBA slate");
+  return out.slice(0, 3);
+}
+
+if (typeof v219BuildContext === 'function'){
+  const baseCtx225 = v219BuildContext;
+  v219BuildContext = function(){
+    const c = baseCtx225.apply(this, arguments);
+    V225.lastCtx = c;
+    return c;
+  };
+  window.v219BuildContext = v219BuildContext;
+}
+
+if (typeof v219SystemPrompt === 'function'){
+  const baseSys225 = v219SystemPrompt;
+  v219SystemPrompt = function(ctxObj){
+    const s = baseSys225.apply(this, arguments);
+    return s + '\n\nFOLLOW-UP SUGGESTIONS:\nAt the very end of your reply, on a new final line, append:\nFOLLOWUPS: <short question 1> | <short question 2> | <short question 3>\nMake each follow-up under 48 characters and relevant to the teams/board discussed.';
+  };
+}
+
+if (typeof v219FormatMd === 'function'){
+  const baseFmt225 = v219FormatMd;
+  v219FormatMd = function(raw){
+    return baseFmt225.call(this, v225StripFollowups(raw));
+  };
+}
+
+if (typeof v221RenderVerdictChat === 'function'){
+  const baseChatRender225 = v221RenderVerdictChat;
+  v221RenderVerdictChat = function(){
+    baseChatRender225.apply(this, arguments);
+    try{
+      if (V219.streaming) return;
+      const hist = V219.history || [];
+      if (!hist.length) return;
+      const last = hist[hist.length - 1];
+      if (!last || last.role !== 'assistant') return;
+      const blocks = document.querySelectorAll('#v219Chat .v221-turn.assistant .v221-ablock');
+      const target = blocks[blocks.length - 1];
+      if (!target || target.querySelector('.v225-followups')) return;
+      const parsed = v225ParseFollowups(last.content);
+      const chips = parsed.length ? parsed : (Array.isArray(last.followups) && last.followups.length ? last.followups : v225FallbackFollowups(V225.lastCtx, (hist[hist.length - 2] || {}).content));
+      if (chips.length){
+        const row = document.createElement('div');
+        row.className = 'v225-followups';
+        row.innerHTML = chips.map(c => `<button type="button" class="v225-fchip" data-v219-q="${v219Esc(c)}">${v219Esc(c)}</button>`).join('');
+        target.appendChild(row);
+      }
+    }catch(e){}
+  };
+}
+
+/* ---------- 6) Window-capture click handlers for Slate Brief & Pick AI refresh ---------- */
+window.addEventListener('click', e => {
+  const t = e.target;
+  if (!t || !t.closest) return;
+
+  if (t.closest('[data-v225-toggle-brief]')){
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    V225.briefOpen = !V225.briefOpen;
+    try{ localStorage.setItem(V225_BRIEF_OPEN_LS, V225.briefOpen ? '1' : '0'); }catch(err){}
+    v225MaybeRunSlateBrief(false);
+    return;
+  }
+
+  if (t.closest('[data-v225-refresh-brief]')){
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    V225.briefOpen = true;
+    v225MaybeRunSlateBrief(true);
+    return;
+  }
+
+  if (t.closest('[data-v225-refresh-pick]')){
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (typeof V166 !== 'undefined' && V166.id && typeof v166Find === 'function'){
+      const p = v166Find(V166.id);
+      if (p) v225RunPickAi(p, true);
+    }
+    return;
+  }
+}, true);
 </script>
 </body>
 </html>
