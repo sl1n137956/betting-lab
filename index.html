@@ -52852,6 +52852,159 @@ document.addEventListener('click', e => {
     });
   }
 }, true);
+/* ===== v223: Framed Text-Chat Rectangle + Fix Blank Status Bar (t461u) =====
+   - Fixes #v222StatusWarn showing an empty amber bar when hidden (.v222-statnote { display: flex } beat [hidden]).
+   - Frames the Verdict AI chat inside a self-contained Snapp.ai-style rounded rectangle card
+     with generous margins on desktop (1280px) and iPhone (390px) and bounded internal scrolling.
+   - Preserves all v220 speed fixes, v221 chat/grounding/Slip Checker, and v222 live AI status sync.
+   ===== */
+APP_BUILD = 223;
+if (typeof V160 !== 'undefined') V160.VER = 223;
+
+(function v223InjectCss(){
+  if (document.getElementById('v223Styles')) return;
+  const st = document.createElement('style');
+  st.id = 'v223Styles';
+  st.textContent = `
+/* Strictly hide empty or hidden status/error bars */
+.v222-statnote[hidden],
+.v222-statnote:empty,
+.v219-err:empty{display:none !important}
+
+/* Framed Snapp.ai-style rounded rectangle chat window */
+.v221-shell{
+  max-width:820px;
+  width:100%;
+  margin:10px auto 26px;
+  height:clamp(500px, calc(100dvh - 195px), 720px);
+  min-height:0;
+  background:linear-gradient(180deg,rgba(15,26,46,.95),rgba(9,17,32,.97));
+  border:1px solid rgba(59,122,235,.28);
+  border-radius:20px;
+  box-shadow:0 22px 54px -22px rgba(0,0,0,.82),0 0 0 1px rgba(147,197,253,.08) inset;
+  overflow:hidden;
+  display:flex;
+  flex-direction:column;
+  position:relative;
+}
+.v221-topbar{
+  flex:0 0 auto;
+  padding:13px 18px;
+  border-bottom:1px solid rgba(59,122,235,.16);
+  background:rgba(11,20,38,.78);
+}
+.v221-feed{
+  flex:1 1 auto;
+  min-height:0;
+  overflow-y:auto;
+  overscroll-behavior:contain;
+  padding:18px 20px 14px;
+  gap:16px;
+}
+.v221-hero{padding:18px 8px 14px;gap:10px}
+.v221-hero h1{font-size:22px}
+.v221-dock{
+  flex:0 0 auto;
+  position:static;
+  bottom:auto;
+  margin-top:0;
+  padding:10px 16px 14px;
+  background:rgba(11,20,38,.66);
+  border-top:1px solid rgba(59,122,235,.15);
+}
+.v221-comp{
+  background:rgba(8,15,29,.9);
+  border:1px solid rgba(59,122,235,.3);
+  border-radius:16px;
+  padding:10px 12px 8px;
+  box-shadow:none;
+}
+
+@media (max-width:999.98px){
+  .v221-shell{
+    width:auto;
+    margin:4px 4px 12px;
+    height:calc(100dvh - 210px - env(safe-area-inset-bottom,0px));
+    min-height:400px;
+    max-height:660px;
+    border-radius:18px;
+    padding-bottom:0;
+  }
+  .v221-topbar{padding:10px 13px}
+  .v221-feed{padding:14px 13px 10px;gap:13px}
+  .v221-dock{
+    position:static;
+    bottom:auto;
+    padding:8px 10px 10px;
+  }
+}
+@media (max-width:600px){
+  .v221-hero{padding:10px 4px 8px;gap:8px}
+  .v221-hero-ic{width:40px;height:40px;font-size:19px}
+  .v221-hero h1{font-size:19.5px}
+  .v221-starter{padding:9px 11px;font-size:12.5px}
+}
+`;
+  document.head.appendChild(st);
+})();
+
+/* Keep #v222StatusWarn strictly hidden unless there is real error text */
+v222SyncStatusChrome = function(){
+  if (typeof v219RenderStatusBadge === 'function') v219RenderStatusBadge();
+  const setHost = document.getElementById('v219SetStatus');
+  if (setHost && typeof v219StatusBadgeHTML === 'function') setHost.innerHTML = v219StatusBadgeHTML();
+
+  const warnHost = document.getElementById('v222StatusWarn');
+  if (warnHost){
+    const st = V219.status || {};
+    const signedIn = (typeof AUTH !== 'undefined' && !!AUTH.user) || !!(V219.aiBaseOverride && V219._testToken);
+    const showWarn = !!(signedIn && !st.checking && st.online === false && st.error && !V219.lastError);
+    if (showWarn){
+      warnHost.hidden = false;
+      warnHost.style.display = 'flex';
+      warnHost.innerHTML = `<span>${v219Esc(st.error)}</span><button type="button" class="btn sm" id="v219RetryStatus">Retry check</button>`;
+    } else {
+      warnHost.hidden = true;
+      warnHost.style.display = 'none';
+      warnHost.innerHTML = '';
+    }
+  }
+};
+
+/* Scroll inside the framed chat feed (#v219Chat) instead of jumping the whole page */
+if (typeof v221RenderVerdictChat === 'function'){
+  const baseV221Chat223 = v221RenderVerdictChat;
+  v221RenderVerdictChat = function(){
+    const prevScroll = window.scrollY;
+    baseV221Chat223.apply(this, arguments);
+    if (window.scrollY !== prevScroll) window.scrollTo({ top: prevScroll, behavior: 'auto' });
+    const feed = document.getElementById('v219Chat');
+    if (feed){
+      const hasHistory = (V219.history && V219.history.length > 0) || V219.streaming;
+      if (hasHistory) feed.scrollTop = feed.scrollHeight;
+    }
+    const warn = document.getElementById('v222StatusWarn');
+    if (warn && warn.hidden){
+      warn.style.display = 'none';
+      warn.innerHTML = '';
+    }
+  };
+}
+
+v219PatchStreamingBubble = function(){
+  const b = document.getElementById('v219StreamContent');
+  if (b){
+    b.innerHTML = V219.streamText ? v219FormatMd(V219.streamText) : '<span class="v221-typing">Thinking…</span>';
+    const feed = document.getElementById('v219Chat');
+    if (feed) feed.scrollTop = feed.scrollHeight;
+  }
+  const th = document.getElementById('v219StreamThink');
+  if (th && V219.streamThink){
+    th.hidden = false;
+    const pre = th.querySelector('pre');
+    if (pre) pre.textContent = V219.streamThink;
+  }
+};
 </script>
 </body>
 </html>
