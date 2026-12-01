@@ -53005,6 +53005,386 @@ v219PatchStreamingBubble = function(){
     if (pre) pre.textContent = V219.streamThink;
   }
 };
+/* ===== v224: Rock-Solid Starter Buttons, Send, Enter, Mode Switch & Auth Flow (t462u) =====
+   - Fixes v219SetMode() only re-rendering when ui.tab === 'ask' (v221/v223 use ui.tab === 'picks').
+   - Hardens v219GetToken() (checks AUTH.user + firebase.auth().currentUser), v219BuildContext() (try/catch + payload cap),
+     and v219SendPrompt() (never silent no-op, 165s abort guard, clears input cleanly, visible error banner).
+   - Handles all 4 starter buttons ([data-v219-q]), #v219SendBtn, Enter on #v219Input, and [data-v219-mode] in capture phase
+     so listeners survive every 30s board render() and cannot be swallowed by other handlers.
+   - Re-renders Verdict chat immediately when onAuthUser() completes sign-in, and auto-sends any pending starter prompt.
+   ===== */
+APP_BUILD = 224;
+if (typeof V160 !== 'undefined') V160.VER = 224;
+
+const V224 = window.V224 = {
+  pendingPrompt: '',
+  streamStartedAt: 0
+};
+
+(function v224InjectCss(){
+  if (document.getElementById('v224Styles')) return;
+  const st = document.createElement('style');
+  st.id = 'v224Styles';
+  st.textContent = `
+.v221-starter,.v221-send,.v221-mpill,.v221-pillbtn,#v219Input{
+  position:relative;
+  z-index:2;
+  pointer-events:auto;
+  touch-action:manipulation;
+}
+`;
+  document.head.appendChild(st);
+})();
+
+function v224IsSignedIn(){
+  if (V219.aiBaseOverride && V219._testToken) return true;
+  if (typeof AUTH !== 'undefined' && AUTH.user) return true;
+  try{
+    if (typeof firebase !== 'undefined' && firebase.apps && firebase.apps.length && firebase.auth().currentUser) return true;
+  }catch(e){}
+  return false;
+}
+
+v219GetToken = async function(){
+  if (V219.aiBaseOverride && V219._testToken) return V219._testToken;
+  let u = (typeof AUTH !== 'undefined' && AUTH.user) ? AUTH.user : null;
+  if (!u){
+    try{
+      if (typeof firebase !== 'undefined' && firebase.apps && firebase.apps.length){
+        u = firebase.auth().currentUser || null;
+        if (u && typeof AUTH !== 'undefined' && !AUTH.user) AUTH.user = u;
+      }
+    }catch(e){}
+  }
+  if (!u || typeof u.getIdToken !== 'function') return '';
+  try{
+    const t = await u.getIdToken();
+    if (t) return t;
+  }catch(e){}
+  try{
+    return await u.getIdToken(true);
+  }catch(e){ return ''; }
+};
+
+v219SetMode = function(id){
+  if (!V219_MODES.some(m => m.id === id)) return;
+  V219.mode = id;
+  try{ localStorage.setItem(V219_MODE_LS, id); }catch(e){}
+  if (typeof ui !== 'undefined' && ((ui.tab === 'picks' && typeof V221 !== 'undefined' && V221.viewMode === 'chat') || ui.tab === 'ask')){
+    const inp = document.getElementById('v219Input');
+    const draft = inp ? inp.value : '';
+    v219RenderAsk();
+    if (draft){
+      const inp2 = document.getElementById('v219Input');
+      if (inp2){ inp2.value = draft; if (typeof v221AutoResizeInput === 'function') v221AutoResizeInput(); }
+    }
+  }
+};
+
+function v224SafeContextAndPrompt(q){
+  let ctxObj = null;
+  try{
+    ctxObj = v219BuildContext(q, V219.focusPlayId);
+  }catch(err){
+    ctxObj = {
+      generatedAtLocal: new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles', dateStyle: 'medium', timeStyle: 'short' }) + ' PT',
+      slateCounts: {
+        totalGames: (typeof games !== 'undefined' && Array.isArray(games)) ? games.length : 0,
+        picks: (typeof plays !== 'undefined' && Array.isArray(plays)) ? plays.filter(p => p && p.verdict === 'good').length : 0
+      },
+      contextFallbackNote: 'Live summary unavailable for this turn.'
+    };
+  }
+  let sysText = '';
+  try{ sysText = v219SystemPrompt(ctxObj); }catch(e){ sysText = 'You are Verdict, the sharp AI sports betting assistant.'; }
+  if (sysText.length > 32000 && ctxObj && typeof ctxObj === 'object'){
+    const slim = {
+      generatedAtLocal: ctxObj.generatedAtLocal,
+      slateCounts: ctxObj.slateCounts,
+      playOfTheDay: ctxObj.playOfTheDay,
+      focusedPlay: ctxObj.focusedPlay,
+      matchedGames: Array.isArray(ctxObj.matchedGames) ? ctxObj.matchedGames.slice(0, 3) : [],
+      topPicks: Array.isArray(ctxObj.topPicks) ? ctxObj.topPicks.slice(0, 6) : [],
+      playerMatches: Array.isArray(ctxObj.playerMatches) ? ctxObj.playerMatches.slice(0, 4) : []
+    };
+    try{ sysText = v219SystemPrompt(slim); }catch(e){}
+  }
+  if (sysText.length > 36000) sysText = sysText.slice(0, 36000);
+  return sysText;
+}
+
+v219SendPrompt = async function(rawText){
+  const q = String(rawText || '').trim();
+  if (!q){
+    const inp = document.getElementById('v219Input');
+    if (inp) inp.focus();
+    return;
+  }
+  if (V219.streaming){
+    // Recover automatically if a previous stream somehow stalled > 165s
+    if (V224.streamStartedAt && Date.now() - V224.streamStartedAt > 165000){
+      try{ if (V219.abortCtrl) V219.abortCtrl.abort(); }catch(e){}
+      V219.streaming = false;
+      V219.abortCtrl = null;
+    } else {
+      try{ if (typeof toast === 'function') toast('Still answering — tap Stop to cancel.'); }catch(e){}
+      return;
+    }
+  }
+
+  const tok = await v219GetToken();
+  const base = v219AiBase();
+  if (!tok){
+    V224.pendingPrompt = q;
+    V219.lastError = 'Sign in required to send messages to Verdict.';
+    v219RenderAsk();
+    try{ if (typeof openAuthModal === 'function') openAuthModal('signin'); }catch(e){}
+    return;
+  }
+  if (!base){
+    V219.lastError = 'AI backend URL is not configured.';
+    v219RenderAsk();
+    return;
+  }
+
+  V224.pendingPrompt = '';
+  V219.lastError = '';
+  const mode = v219ModeObj();
+  const sysText = v224SafeContextAndPrompt(q);
+  const prior = [];
+  let charBudget = sysText.length + q.length;
+  for (const m of (V219.history || []).slice(-10).reverse()){
+    if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
+    const c = String(m.content || '').trim();
+    if (!c) continue;
+    if (charBudget + c.length > 44000) break;
+    charBudget += c.length;
+    prior.unshift({ role: m.role, content: c });
+  }
+
+  const inpEl = document.getElementById('v219Input');
+  if (inpEl) inpEl.value = '';
+
+  V219.history.push({ role: 'user', content: q, at: Date.now() });
+  v219SaveHistory();
+
+  V219.streaming = true;
+  V224.streamStartedAt = Date.now();
+  V219.streamText = '';
+  V219.streamThink = '';
+  const ac = new AbortController();
+  V219.abortCtrl = ac;
+  const clientTimeout = setTimeout(() => {
+    try{ ac.abort(new Error('Request timed out (165s)')); }catch(e){ ac.abort(); }
+  }, 165000);
+
+  v219RenderAsk();
+
+  const payload = {
+    model: mode.model,
+    stream: true,
+    messages: [{ role: 'system', content: sysText }, ...prior, { role: 'user', content: q }],
+    options: { temperature: 0.2, num_predict: 1200 }
+  };
+
+  try{
+    const resp = await fetch(`${base}/ai/chat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer ' + tok
+      },
+      body: JSON.stringify(payload),
+      signal: ac.signal
+    });
+
+    if (!resp.ok){
+      const errData = await resp.json().catch(() => null);
+      throw new Error((errData && errData.error) || `Request failed (HTTP ${resp.status})`);
+    }
+    if (!resp.body) throw new Error('Empty streaming response from server.');
+
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    let gotAny = false;
+
+    while (true){
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop() || '';
+      for (let line of lines){
+        line = line.trim();
+        if (!line) continue;
+        if (line.startsWith('data:')) line = line.slice(5).trim();
+        if (line === '[DONE]') continue;
+        let obj = null;
+        try{ obj = JSON.parse(line); }catch(e){ continue; }
+        if (obj.error) throw new Error(String(obj.error));
+        if (obj.message){
+          if (obj.message.thinking) V219.streamThink += obj.message.thinking;
+          if (obj.message.content){
+            V219.streamText += obj.message.content;
+            gotAny = true;
+          }
+        } else if (typeof obj.response === 'string'){
+          V219.streamText += obj.response;
+          gotAny = true;
+        }
+      }
+      v219PatchStreamingBubble();
+    }
+    if (buf.trim()){
+      try{
+        const obj = JSON.parse(buf.trim().replace(/^data:\s*/, ''));
+        if (obj && obj.message && obj.message.content){ V219.streamText += obj.message.content; gotAny = true; }
+      }catch(e){}
+    }
+
+    const finalTxt = V219.streamText.trim() || (gotAny ? '' : 'No response tokens received from the model.');
+    V219.history.push({
+      role: 'assistant',
+      content: finalTxt,
+      thinking: V219.streamThink.trim(),
+      model: mode.model,
+      at: Date.now()
+    });
+    v219SaveHistory();
+    V219.status.online = true;
+    V219.status.error = '';
+    V219.status.checkedAt = Date.now();
+  }catch(err){
+    if (err && err.name === 'AbortError'){
+      if (V219.streamText.trim()){
+        V219.history.push({ role: 'assistant', content: V219.streamText.trim(), thinking: V219.streamThink.trim(), model: mode.model, at: Date.now() });
+        v219SaveHistory();
+      } else if (ac.signal && ac.signal.reason instanceof Error){
+        V219.lastError = ac.signal.reason.message;
+      }
+    } else {
+      V219.lastError = String((err && err.message) || err || 'Failed to get AI response.');
+      if (/unreachable|offline|tunnel/i.test(V219.lastError)) V219.status.online = false;
+    }
+  }finally{
+    clearTimeout(clientTimeout);
+    V219.streaming = false;
+    V224.streamStartedAt = 0;
+    V219.streamText = '';
+    V219.streamThink = '';
+    V219.abortCtrl = null;
+    v219RenderAsk();
+  }
+};
+
+/* Re-render Verdict chat immediately on Firebase auth restore/sign-in and send any pending starter prompt */
+if (typeof onAuthUser === 'function'){
+  const baseOnAuthUser224 = onAuthUser;
+  onAuthUser = async function(u){
+    try{
+      if (typeof AUTH !== 'undefined') AUTH.user = u || null;
+      if (typeof ui !== 'undefined' && ui.tab === 'picks' && typeof V221 !== 'undefined' && V221.viewMode === 'chat'){
+        v221RenderVerdictChat();
+      }
+      if (u && V224.pendingPrompt){
+        const pending = V224.pendingPrompt;
+        V224.pendingPrompt = '';
+        try{ if (typeof closeAuthModal === 'function') closeAuthModal(); }catch(e){}
+        setTimeout(() => v219SendPrompt(pending), 50);
+      }
+    }catch(e){}
+    return await baseOnAuthUser224.apply(this, arguments);
+  };
+}
+
+/* Unified capture-phase click & Enter handlers so nothing can swallow or drop clicks after re-renders */
+window.addEventListener('click', e => {
+  const t = e.target;
+  if (!t || !t.closest) return;
+
+  const starter = t.closest('[data-v219-q]');
+  if (starter){
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const q = starter.getAttribute('data-v219-q') || '';
+    if (!v224IsSignedIn()){
+      V224.pendingPrompt = q;
+      V219.lastError = 'Sign in to ask Verdict.';
+      v219RenderAsk();
+      try{ if (typeof toast === 'function') toast('Sign in first to ask Verdict'); }catch(err){}
+      if (typeof openAuthModal === 'function') openAuthModal('signin');
+      else if (typeof setTab === 'function'){ setTab('settings'); if (typeof render === 'function') render(); }
+      return;
+    }
+    v219SendPrompt(q);
+    return;
+  }
+
+  const sendBtn = t.closest('#v219SendBtn');
+  if (sendBtn){
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const inp = document.getElementById('v219Input');
+    v219SendPrompt(inp ? inp.value : '');
+    return;
+  }
+
+  const stopBtn = t.closest('#v219StopBtn');
+  if (stopBtn){
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    v219StopStream();
+    return;
+  }
+
+  const modeBtn = t.closest('[data-v219-mode]');
+  if (modeBtn){
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    v219SetMode(modeBtn.getAttribute('data-v219-mode'));
+    return;
+  }
+
+  const clearBtn = t.closest('#v219ClearChat');
+  if (clearBtn){
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    v219StopStream();
+    V219.streaming = false;
+    V219.history = [];
+    V219.lastError = '';
+    v219SaveHistory();
+    v219RenderAsk();
+    return;
+  }
+
+  const clearFocus = t.closest('#v219ClearFocus');
+  if (clearFocus){
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    V219.focusPlayId = null;
+    v219RenderAsk();
+    return;
+  }
+
+  const signInBtn = t.closest('#v219SignInBtn');
+  if (signInBtn){
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (typeof openAuthModal === 'function') openAuthModal('signin');
+    else if (typeof setTab === 'function'){ setTab('settings'); if (typeof render === 'function') render(); }
+    return;
+  }
+}, true);
+
+window.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.target && e.target.id === 'v219Input'){
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    v219SendPrompt(e.target.value);
+  }
+}, true);
 </script>
 </body>
 </html>
