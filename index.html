@@ -51967,6 +51967,209 @@ document.addEventListener('keydown', e => {
     v219SendPrompt(e.target.value);
   }
 });
+/* ===== v220: fast load, no tab crashes (t455u "y is verdict always taking forever to load and always crashing")
+   Root causes (measured on v219, clean visit, first 60 s; a signed-in admin phone/PC behaves the same as a visitor):
+   - ~960 requests and ~184 MB of ESPN JSON downloaded and parsed on the main thread in the first minute, on every device.
+     * Team schedules (~1 MB each): ~150 downloads (~90 MB). Two features fetched the SAME schedule separately.
+     * Player game logs (~180 KB each): ~170 downloads (~34 MB). Game summaries (~450 KB each): ~150 (~17 MB).
+     * The "tracked universe" crawler (every market of every game, for the learners) ran on every device.
+   - Cache thrash: v209's 5-minute storage cleanup also cut the IN-MEMORY caches to 45 schedules / 70 summaries /
+     70 forecasts while a slate needs ~300 / ~150 / ~100, so the same big files were downloaded again every few minutes.
+   - Saved team schedules came back from storage with text dates, so the odds-history step threw on return visits.
+   - When the VPS is offline, the admin phone/PC became publisher and also ran the one-time history repairs.
+   Fix (board, look and features unchanged):
+   1. Shared enrichment: the pinned VPS publishes the small results of its ESPN digging (game summaries, team
+      schedules/records, player game logs, injury impact, weather, closing lines, prop athletes) to /p/ctx every
+      10 min. Other devices load it at start-up (in parallel) and only download what is missing.
+   2. The universe crawler runs only on the pinned VPS.
+   3. In-memory caches keep the whole slate (storage copies keep v209's small limits).
+   4. One download per team schedule feeds both caches; identical in-flight requests are shared.
+   5. Saved schedule dates are restored as real dates.
+   6. One-time history repairs run only on the pinned VPS (or when forced from the admin tools).
+   7. First board: scoreboards load 12 at a time instead of 6 (same requests, about twice as fast).
+   ===== */
+APP_BUILD = 220;
+if (typeof V160 !== 'undefined') V160.VER = 220;
+const V220 = window.V220 = {ctxTry:0, ctxAt:0, ctxN:{}, ctxErr:'', ctxPubAt:0, ctxPubN:0, ctxPubBytes:0, dedup:0, crossTm:0, crossSched:0,
+  skipped:{uniSb:0, uniProps:0, repair:0}, revived:0};
+function v220Pinned(){ try{ return typeof v168Pinned === 'function' && v168Pinned(); }catch(e){ return false; } }
+
+/* ---- 4) restore saved schedule dates ---- */
+function v220Revive(entry){
+  if (!entry || !Array.isArray(entry.games)) return entry;
+  for (const x of entry.games){ if (x && x.date && !(x.date instanceof Date)){ const d = new Date(x.date); x.date = d; V220.revived++; } }
+  return entry;
+}
+try{ if (typeof schedCache !== 'undefined' && schedCache) for (const k in schedCache) v220Revive(schedCache[k]); }catch(e){}
+
+/* ---- 6) stop cache thrash: v209's 5-minute cleanup cut the in-memory caches to 45 team schedules / 70 game summaries /
+   70 forecasts while a normal slate needs ~300 / ~150 / ~100, so the same 1 MB schedules and 450 KB summaries were
+   downloaded again every few minutes. In memory we now keep the whole slate (still max 12 h / 24 h old); the copies
+   saved in browser storage keep v209's small limits. ---- */
+if (typeof v209KeepTopMap === 'function'){
+  const base = v209KeepTopMap;
+  v209KeepTopMap = function(obj, maxN, timeFn, maxAgeMs){
+    try{
+      if (typeof schedCache !== 'undefined' && obj === schedCache) maxN = Math.max(maxN, 420);
+      else if (typeof sumCache !== 'undefined' && obj === sumCache) maxN = Math.max(maxN, 260);
+      else if (typeof wxCache !== 'undefined' && obj === wxCache) maxN = Math.max(maxN, 160);
+      else if (typeof pimp !== 'undefined' && obj === pimp) maxN = Math.max(maxN, 300);
+    }catch(e){}
+    const out = base.call(this, obj, maxN, timeFn, maxAgeMs);
+    try{ if (typeof schedCache !== 'undefined' && obj === schedCache) for (const k in out) v220Revive(out[k]); }catch(e){}
+    return out;
+  };
+}
+
+/* ---- 3) one download per schedule, shared in-flight requests ---- */
+const V220_INFL = new Map();
+const V220_PATH2LG = (function(){ const m = {}; try{ for (const lg in LMAP) if (LMAP[lg] && LMAP[lg].path && !m[LMAP[lg].path]) m[LMAP[lg].path] = lg; }catch(e){} return m; })();
+let _v220SaveT = 0;
+function v220SaveSoon(){ clearTimeout(_v220SaveT); _v220SaveT = setTimeout(()=>{ try{ if (typeof tmSave === 'function') tmSave(); }catch(e){} try{ saveJSON(SCHED_KEY, schedCache); }catch(e){} }, 4000); }
+function v220OnFetched(url, r){
+  if (!r || !r.ok || !r.data) return;
+  const m = /\/sports\/([a-z0-9.\-]+\/[a-z0-9.\-]+)\/teams\/(\d+)\/schedule(?:\?|$)/.exec(url); if (!m) return;
+  const lg = V220_PATH2LG[m[1]], id = m[2]; if (!lg) return;
+  const k = lg + ':' + id; let ch = false;
+  try{ if (typeof TM !== 'undefined' && typeof tmParse === 'function' && (!TM[k] || Date.now() - (TM[k].t||0) > 3600000)){ TM[k] = tmParse(lg, id, r.data); V220.crossTm++; ch = true; } }catch(e){}
+  try{ if (typeof schedCache !== 'undefined' && typeof schedEventScore === 'function' && (!schedCache[k] || Date.now() - (schedCache[k].t||0) > 3600000)){
+    schedCache[k] = {t: Date.now(), games: (r.data.events||[]).map(e=>schedEventScore(e, id)).filter(Boolean)}; V220.crossSched++; ch = true; } }catch(e){}
+  if (ch) v220SaveSoon();
+}
+if (typeof fetchJSON === 'function'){
+  const base = fetchJSON;
+  fetchJSON = function(url, timeoutMs, opts){
+    const u = String(url||'');
+    const share = !(opts && (opts.method || opts.body)) && /\/teams\/\d+\/schedule|\/summary\?event=|\/athletes\/\d+\/gamelog|\/athletes\/\d+(\?|$)|\/competitions\/\d+\/odds(\?|$)/.test(u);
+    if (share && V220_INFL.has(u)){ V220.dedup++; return V220_INFL.get(u); }
+    const p = Promise.resolve(base.apply(this, arguments)).then(r => { try{ v220OnFetched(u, r); }catch(e){} return r; });
+    if (share){ V220_INFL.set(u, p); p.then(()=>V220_INFL.delete(u), ()=>V220_INFL.delete(u)); }
+    return p;
+  };
+}
+
+/* ---- 1) background-only crawling (the "tracked universe": every market of every game, for the learners) runs only on
+   the pinned always-on VPS; it never shows on screen and the VPS publishes what it learns ---- */
+if (typeof uniScanScoreboards === 'function'){
+  const base = uniScanScoreboards;
+  uniScanScoreboards = async function(){ if (!v220Pinned()){ V220.skipped.uniSb++; return {skipped:'not the always-on publisher'}; } return base.apply(this, arguments); };
+}
+if (typeof uniCaptureProps === 'function'){
+  const base = uniCaptureProps;
+  uniCaptureProps = async function(){ if (!v220Pinned()){ V220.skipped.uniProps++; return {skipped:'not the always-on publisher'}; } return base.apply(this, arguments); };
+}
+
+/* ---- 5) one-time history repairs: pinned VPS only (or forced from admin tools) ---- */
+for (const nm of ['v215RepairHistory', 'v217RepairHistory']){
+  try{ const f = window[nm]; if (typeof f !== 'function') continue;
+    const w = async function(force){ if (!force && !v220Pinned()){ V220.skipped.repair++; return null; } return f.apply(this, arguments); };
+    if (nm === 'v215RepairHistory') v215RepairHistory = w; else v217RepairHistory = w;
+    window[nm] = w;
+  }catch(e){}
+}
+
+/* ---- 2) shared enrichment (/p/ctx) ---- */
+const V220_CTX_MS = 10*60000;
+function v220Pick(obj, maxAge, ok){ const o = {}, now = Date.now(); if (!obj) return o; for (const k in obj){ const v = obj[k]; if (v && v.t && now - v.t < maxAge && (!ok || ok(v))) o[k] = v; } return o; }
+function v220Cap(o, n){ const ks = Object.keys(o); if (ks.length <= n) return o; ks.sort((a,b)=>(o[b].t||0)-(o[a].t||0)); const out = {}; for (const k of ks.slice(0, n)) out[k] = o[k]; return out; }
+function v220Strip(rows, keys){ return (rows||[]).map(r=>{ const o = {}; for (const k in r){ if (r[k] !== null && r[k] !== undefined) o[k] = r[k]; else keys.add(k); } return o; }); }
+function v220BuildCtx(){
+  const c = {v:2, at:Date.now(), b:APP_BUILD};
+  // teams that play in the next 3 days (what the odds-history records and team facts need)
+  const teams = new Set();
+  try{ const lim = Date.now() + 72*3600000; for (const g of (games||[])){ if (!g || g.state !== 'pre' || !(g.start && g.start.getTime && g.start.getTime() < lim)) continue; for (const sd of ['home','away']) if (g[sd] && g[sd].id) teams.add(g.league + ':' + g[sd].id); } }catch(e){}
+  const onlyTeams = o => { const out = {}; for (const k in o) if (teams.has(k)) out[k] = o[k]; return out; };
+  try{ c.sum = v220Pick(sumCache, 6*3600000); }catch(e){}
+  try{ c.sched = onlyTeams(v220Pick(schedCache, 12*3600000, v=>Array.isArray(v.games))); }catch(e){}
+  try{ c.tm = onlyTeams(v220Pick(TM, 6*3600000)); }catch(e){}
+  try{ c.pimp = v220Pick(pimp, 12*3600000); }catch(e){}
+  try{ c.miss = v220Pick(missCache, 12*3600000); }catch(e){}
+  try{ c.wx = v220Pick(wxCache, 90*60000, v=>!!v.wx); }catch(e){}
+  try{ c.hist = v220Pick(oddsHistCache, 30*86400000); }catch(e){}
+  try{ c.geo = geoCache; }catch(e){}
+  try{ c.ath = v220Cap(v220Pick(propAthleteCache, 24*3600000), 600); }catch(e){}
+  // player game logs, empty fields left out (restored as null on arrival)
+  try{ const keys = new Set(), src = v220Cap(v220Pick(glCache, 3*3600000, v=>v.data && Array.isArray(v.data.rows)), 260); c.gl = {};
+    for (const k in src){ const v = src[k]; c.gl[k] = {t: v.t, data: Object.assign({}, v.data, {rows: v220Strip(v.data.rows, keys)})}; } c.glKeys = [...keys]; }catch(e){}
+  // prop logs for sports whose log isn't simply rebuilt from the game log above
+  try{ const keys = new Set(), src = v220Cap(v220Pick(propLogCache, 3*3600000, v=>Array.isArray(v.rows)), 200); c.plog = {};
+    for (const k in src){ if (/^(nba|wnba|ncaab):/.test(k)) continue; c.plog[k] = {t: src[k].t, rows: v220Strip(src[k].rows, keys)}; } c.plogKeys = [...keys]; }catch(e){}
+  try{ let n = JSON.stringify(c).length; if (n > 1700000){ delete c.plog; n = JSON.stringify(c).length; } if (n > 1700000){ delete c.gl; } }catch(e){}
+  return c;
+}
+function v220Merge(dst, src, fix){
+  let n = 0; if (!dst || !src) return 0; const now = Date.now();
+  for (const k in src){ const v = src[k]; if (!v || !v.t) continue; const cur = dst[k]; const curT = cur ? (+cur.pt || +cur.t || 0) : 0;
+    if (!cur || curT < v.t){ const o = fix ? fix(v) : v; if (now - v.t < 3*3600000){ o.pt = v.t; o.t = Math.max(v.t, now - 60000); } dst[k] = o; n++; } }
+  return n;
+}
+function v220ReviveRows(rows){ if (Array.isArray(rows)) for (const r of rows) if (r && r.date && !(r.date instanceof Date)) r.date = new Date(r.date); return rows; }
+async function v220LoadCtx(){
+  if (v220Pinned() || typeof PUB_BASE === 'undefined') return false;
+  const ctl = new AbortController(); const to = setTimeout(()=>ctl.abort(), 4000);
+  try{
+    const r = await fetch(PUB_BASE + '/p/ctx', {signal: ctl.signal});
+    if (!r.ok) throw new Error('ctx ' + r.status);
+    const c = await r.json();
+    if (!c || !c.at || Date.now() - c.at > 45*60000){ V220.ctxErr = c && c.at ? 'stale' : 'empty'; return false; }
+    const N = {}, save = [];   // merge now (memory), write to storage later so the first board isn't held up
+    try{ N.sum = v220Merge(sumCache, c.sum); if (N.sum) save.push(()=>saveJSON(LS.sum, sumCache)); }catch(e){}
+    try{ N.sched = v220Merge(schedCache, c.sched, v220Revive); if (N.sched) save.push(()=>saveJSON(SCHED_KEY, schedCache)); }catch(e){}
+    try{ N.tm = v220Merge(TM, c.tm); if (N.tm && typeof tmSave === 'function') save.push(()=>tmSave()); }catch(e){}
+    try{ N.pimp = v220Merge(pimp, c.pimp); if (N.pimp) save.push(()=>saveJSON(PIMP_KEY, pimp)); }catch(e){}
+    try{ N.miss = v220Merge(missCache, c.miss); if (N.miss) save.push(()=>saveJSON(MISS_KEY, missCache)); }catch(e){}
+    try{ N.wx = v220Merge(wxCache, c.wx); if (N.wx) save.push(()=>saveJSON(LS.wx, wxCache)); }catch(e){}
+    try{ N.hist = v220Merge(oddsHistCache, c.hist); if (N.hist) save.push(()=>saveJSON(ODDS_HIST_KEY, oddsHistCache)); }catch(e){}
+    const fill = (rows, keys) => { if (Array.isArray(rows) && Array.isArray(keys)) for (const r of rows) for (const k of keys) if (!(k in r)) r[k] = null; return v220ReviveRows(rows); };
+    try{ N.gl = v220Merge(glCache, c.gl, v=>{ fill(v.data && v.data.rows, c.glKeys); return v; }); }catch(e){}
+    try{ N.plog = v220Merge(propLogCache, c.plog, v=>{ fill(v.rows, c.plogKeys); return v; }); }catch(e){}
+    try{ N.ath = v220Merge(propAthleteCache, c.ath); if (N.ath) save.push(()=>saveJSON('bl_prop_athletes', propAthleteCache)); }catch(e){}
+    try{ if (c.geo){ let g = 0; for (const k in c.geo) if (!geoCache[k]){ geoCache[k] = c.geo[k]; g++; } if (g) save.push(()=>saveJSON(LS.geo, geoCache)); N.geo = g; } }catch(e){}
+    if (save.length){ let i = 0; const step = () => { if (i >= save.length) return; try{ save[i++](); }catch(e){} setTimeout(step, 400); }; setTimeout(step, 12000); }
+    V220.ctxAt = c.at; V220.ctxN = N; V220.ctxErr = '';
+    return true;
+  }catch(e){ V220.ctxErr = String(e && e.message || e).slice(0, 60); return false; }
+  finally{ clearTimeout(to); }
+}
+async function v220PublishCtx(){
+  if (!v220Pinned() || typeof v154Pub !== 'function' || !v154Pub() || typeof v154Put !== 'function') return false;
+  const c = v220BuildCtx(); if (!c.sum || Object.values(c.sum).filter(v=>v && v.fx).length < 3) return false;
+  const ok = await v154Put('ctx', c);
+  if (ok){ V220.ctxPubAt = Date.now(); V220.ctxPubN++; try{ V220.ctxPubBytes = JSON.stringify(c).length; }catch(e){} }
+  return ok;
+}
+setInterval(()=>{ try{ if (Date.now() - V220.ctxPubAt > V220_CTX_MS) v220PublishCtx().catch(()=>{}); }catch(e){} }, 60000);
+/* start the shared-context download right away (in parallel with the app's own start-up), so the first refresh doesn't wait on it */
+V220.T = {boot: Math.round(performance.now())};
+let _v220CtxP = null;
+function v220CtxKick(){ if (v220Pinned()) return null; V220.ctxTry = Date.now(); _v220CtxP = v220LoadCtx().then(ok=>{ V220.T.ctx = Math.round(performance.now()); return ok; }); return _v220CtxP; }
+v220CtxKick();
+if (typeof refresh === 'function'){
+  const base = refresh;
+  refresh = async function(){
+    if (!V220.T.refresh0) V220.T.refresh0 = Math.round(performance.now());
+    if (!v220Pinned() && !busy){
+      if (Date.now() - V220.ctxTry > 9*60000) v220CtxKick();
+      if (_v220CtxP){ const p = _v220CtxP; try{ await Promise.race([p, new Promise(r=>setTimeout(r, 1500))]); }catch(e){} if (_v220CtxP === p) _v220CtxP = null; }
+    }
+    const r = await base.apply(this, arguments);
+    if (!V220.T.board && typeof lastUpdated !== 'undefined' && lastUpdated) V220.T.board = Math.round(performance.now());
+    return r;
+  };
+}
+/* scoreboards: 12 at a time instead of 6 (same number of requests, the board just arrives about twice as fast) */
+let _v220Boost = 0;
+if (typeof pool === 'function'){
+  const basePool = pool;
+  pool = function(tasks, n){ if (_v220Boost && (n == null || n === 6)) n = 12; return basePool.call(this, tasks, n); };
+}
+if (typeof fetchEspn === 'function'){
+  const base = fetchEspn;
+  fetchEspn = async function(){ const t0 = performance.now(); _v220Boost++; let r; try{ r = base.apply(this, arguments); }finally{ _v220Boost--; } r = await r; if (!V220.T.espn) V220.T.espn = [Math.round(t0), Math.round(performance.now())]; return r; };
+}
+window.v220Status = () => ({build: APP_BUILD, pinned: v220Pinned(), ctxAt: V220.ctxAt ? new Date(V220.ctxAt).toISOString() : null,
+  ctxN: V220.ctxN, ctxErr: V220.ctxErr, ctxPubN: V220.ctxPubN, ctxPubBytes: V220.ctxPubBytes, dedup: V220.dedup, crossTm: V220.crossTm, crossSched: V220.crossSched,
+  skipped: V220.skipped, revived: V220.revived, inflight: V220_INFL.size, T: V220.T});
 </script>
 </body>
 </html>
