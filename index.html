@@ -16506,7 +16506,7 @@ async function uniLoadLearn(force){
       const req = d.transaction('uniDone').objectStore('uniDone').openCursor(IDBKeyRange.lowerBound(lo), 'prev');
       req.onsuccess = ()=>{ const c = req.result; if (!c || out.length >= UNI_LEARN_CAP) return res();
         const r = c.value;
-        if (r.b==='props' && r.src==='sb' && (r.y===0 || r.y===1) && uniP(r)!=null && uniPrice(r)!=null){
+        if (r.b==='props' && r.src==='sb' && !r.alt && !r.yes && (r.y===0 || r.y===1) && uniP(r)!=null && uniPrice(r)!=null){   // v227: main lines only
           const v = uniV(r);
           out.push({i:r.id||r.i, t:r.t, eventId:r.ev, league:r.l, playerId:r.pid, kind:r.kind, side:r.side, line:r.pt, price:uniPrice(r), p:uniP(r), implied:imp(uniPrice(r)), verdict:v, sg:v==='good'?1:0, y:r.y, res:r.res, graded:r.g, minsToTip:r.mins, uni:1});
         }
@@ -20086,7 +20086,7 @@ function mlogRank(o){ return o ? ((o.res && o.res!=='ungradeable') ? 4 : o.res ?
 function mlogCompact(r){
   if (!r || (r.b!=='games' && r.b!=='props')) return null;
   const v = uniB(r); if (v!=='good' && v!=='watch' && v!=='avoid') return null;   // v101: good = ever a Pick
-  if (r.b==='props' && (r.alt || r.yes) && !r.shown) return null;     // alt/yes-no ladders: only when the board showed them
+  if (r.b==='props' && (r.alt || r.yes)) return null;     // v227: alt / milestone / yes-no rungs are never logged, shown or not
   const id = String(r.id || r.i || ''); if (!id) return null;
   const o = {b:r.b, s:r.src||'', l:r.l||'', ev:String(r.ev||''), t:+r.t||0, sd:r.side||'', v};
   const pr = uniBPrice(r), p = uniBP(r); if (uniLocked(r)){ o.lkd = 1; const lp = uniPrice(r); if (lp!=null && isFinite(+lp) && Math.round(+lp)!==Math.round(+pr)) o.lpr = Math.round(+lp); } if (pr!=null && isFinite(+pr)) o.pr = Math.round(+pr); if (p!=null && isFinite(+p)) o.p = Math.round(+p*10000)/10000;
@@ -31732,6 +31732,7 @@ window.v171Status = () => ({build: APP_BUILD, pod: document.querySelectorAll('#v
     if (r.b === 'games') { o.mk = r.mk || ''; if (r.game) o.gm = String(r.game).slice(0, 40); }
     else { o.k = r.kind || ''; if (r.pn) o.pn = String(r.pn).slice(0, 40); if (r.pid) o.pid = String(r.pid); }
     if (r.pt != null && isFinite(+r.pt)) o.pt = +r.pt;
+    if (r.alt) o.alt = 1; if (r.yes) o.yes = 1;
     if (r.book) o.bk = String(r.book).slice(0, 24);
     { const sv = (r.lk && r.lk.sv) || r.sv; if (sv) o.sv = sv; }
     if (r.shown) o.sh = 1; if (r.u != null) o.u = +r.u; if (r.lk) o.lk = 1; if (r.mins != null) o.mn = +r.mins;
@@ -31744,6 +31745,7 @@ window.v171Status = () => ({build: APP_BUILD, pod: document.querySelectorAll('#v
     if (out) return out;
     try {
       if (!r || (r.b !== 'games' && r.b !== 'props')) return null;
+      if (r.b === 'props' && (r.alt || r.yes)) return null;   // v227: main lines only, never alt / milestone / yes-no rungs
       const v = (typeof uniB === 'function' ? uniB(r) : (r.lk ? r.lk.v : r.v)) || 'nocall';
       return pack(r, v);
     } catch (e) { return null; }
@@ -40068,10 +40070,12 @@ mlogInjectOpen = function(){
   for (const [d, m] of MLOG.raw){
     for (const [id, o] of m){
       if (o.res || !(o.t < now - 3*3600000) || o.t < now - 4*86400000 || UNI.has(id)) continue;
+      if (o.alt || o.yes || (typeof v227RowOk === 'function' && !v227RowOk(o))) continue;   // v227: main lines only
       const wasLocked = !!(o.lk || o.lkd);
       const row = {i:id, id, b:o.b, src:o.s, l:o.l, ev:o.ev, t:o.t, mk:o.mk, side:o.sd, pt:o.pt, kind:o.k, pid:o.pid, pn:o.pn, game:o.gm, book:o.bk, v:o.v, p:o.p, price:o.pr, shown:o.sh, u:o.u, mins:o.mn,
         pk:o.v==='good' ? {price:o.pr, p:o.p, at:o.at} : undefined, fd:mlogDay(o.t||o.at), first:o.at||o.t, at:o.at||o.t, y:null, _cloud:1};
       if (o.fr != null) row.fr = o.fr;
+      if (o.alt) row.alt = 1; if (o.yes) row.yes = 1;
       if (o.op != null) row.op = o.op;
       if (o.un != null) row.un = o.un;
       if (o.lad) row.lad = o.lad;
@@ -49123,6 +49127,8 @@ function v215DayCoordModelKeys(d){
     let n = 0;
     for (const r of UNI.values()){
       if (!r || r.b !== 'props' || r.src !== 'sb') continue;
+      if (r.alt || r.yes) continue;   // v227: main line only, never alt / milestone / yes-no rungs
+      if (typeof v227PsRowOk === 'function' && !v227PsRowOk({alt:r.alt, yes:r.yes, ev:r.ev, pid:r.pid, pn:r.pn, k:r.kind, sd:r.side, pt:r.pt})) continue;
       if (!(r._v207p || r.wouldGood)) continue;
       if (+r.t < V215_PAUSE_AT) continue;
       if (L.r[r.i]) continue;
@@ -54983,6 +54989,343 @@ window.v226Status = () => ({
   promoCleared: V226.promoCleared,
   syncStats: V226.syncStats
 });
+/* ===== v227: main lines only, everywhere (Stanley, Dec 2 2026) =====
+   Rule: every model backtest and forward test, for games, props and every other bet type, counts the MAIN line
+   only. No alternate spreads / totals, no milestone ("20+") or yes/no ladders, no extra two-way rungs.
+   Games: spread / total / moneyline from the sportsbook's single main line. Non-sportsbook rows (Polymarket, Kalshi,
+   Novig, ProphetX, Crypto.com) and any other market key never count, on write or read.
+   Props: one line per (event, player, stat): the two-way Over/Under line whose odds are closest to even
+   (nearest -110/-110). Everything else is dropped at capture (uniPairDk / pairEspnProps / uniUpsert), at log
+   (mlogCompact / mlogQueue / 111b), in the shadow props forward test, and on every read the learners and results use
+   (v153BoardPick, v131Keep, mlogOnePerBet, propLearnRows, uniLoadLearn, shadow stats/merge).
+   Old Firestore rows are not rewritten; they are ignored on read. ===== */
+APP_BUILD = 227; if (typeof V160 !== 'undefined') V160.VER = 227;
+
+const V227_LS = 'bl_v227_main_v1';
+const V227_WIN = 25 * 60000;                       // rungs captured in the same look (the newest feed) are all within this
+const V227_GAME_MK = new Set(['ml', 'spread', 'total']);
+var V227 = window.V227 = { main: new Map(), idx: null, idxSig: '', idxAt: 0, st: { capDrop: 0, boardDrop: 0, rowDrop: 0, purged: 0, shadowDrop: 0, queueDrop: 0 } };
+
+/* ---------- pure helpers ---------- */
+function v227Imp(a){
+  a = +a; if (!isFinite(a) || Math.abs(a) < 100) return null;
+  return a > 0 ? 100 / (a + 100) : -a / (-a + 100);
+}
+/* fair Over probability of a real two-way Over/Under pair; null when either side is missing or the pair is not a two-way market */
+function v227FairOver(o, u){
+  const a = v227Imp(o), b = v227Imp(u);
+  if (a == null || b == null) return null;
+  const s = a + b;
+  if (!(s >= 0.97 && s <= 1.25)) return null;
+  return a / s;
+}
+/* cands: [{line, over, under}] -> the main line (most balanced two-way price), or null when none is a two-way line */
+function v227MainLine(cands){
+  let best = null;
+  for (const c of cands || []){
+    if (!c || c.line == null || !isFinite(+c.line)) continue;
+    const f = v227FairOver(c.over, c.under);
+    if (f == null) continue;
+    const gap = Math.round(Math.abs(f - 0.5) * 1e6) / 1e6;
+    const dist = Math.abs(-110 - +c.over) + Math.abs(-110 - +c.under);
+    if (!best || gap < best.gap || (gap === best.gap && (dist < best.dist || (dist === best.dist && Math.abs(+c.line) < Math.abs(+best.line))))) best = { line: +c.line, gap, dist };
+  }
+  return best ? best.line : null;
+}
+const v227Eq = (a, b) => a != null && b != null && Math.abs(+a - +b) < 1e-9;
+function v227Key(o){
+  const ev = o.ev != null ? o.ev : o.eventId, who = o.pid != null && o.pid !== '' ? o.pid : (o.playerId != null && o.playerId !== '' ? o.playerId : (o.pn != null && o.pn !== '' ? o.pn : o.playerName)), k = o.k != null ? o.k : o.kind;
+  return `${ev == null ? '' : ev}|${who == null ? '' : who}|${k == null ? '' : k}`;
+}
+function v227Pt(o){ const x = o.pt != null ? o.pt : o.line; return x == null || x === '' || !isFinite(+x) ? null : +x; }
+function v227Side(o){ const s = String(o.sd != null ? o.sd : (o.side != null ? o.side : '')).toLowerCase(); return s === 'over' || s === 'under' ? s : ''; }
+function v227Px(o){
+  const c = [o.lpr, o.pr, o.price, o.lk && o.lk.price];
+  for (const x of c) if (x != null && isFinite(+x) && Math.abs(+x) >= 100) return +x;
+  return null;
+}
+
+/* main line per (athlete, stat) straight from the raw ESPN DraftKings records (before any validator touches them).
+   typer(typeName) -> {kind} or null to skip (milestones, yes/no, period / unmapped types are not "lines" here) */
+function v227MainFromRecs(recs, typer){
+  const grp = new Map();
+  for (const rec of recs || []){
+    const ref = rec && rec.athlete && rec.athlete.$ref;
+    const aid = typeof athleteIdFromRef === 'function' ? athleteIdFromRef(ref) : String(ref || '').replace(/\D+/g, '');
+    if (!aid) continue;
+    const T = typer((rec.type && rec.type.name) || '');
+    if (!T || !T.kind) continue;
+    const price = rec.odds && rec.odds.american && rec.odds.american.value != null ? +rec.odds.american.value : null;
+    if (price == null || !isFinite(price)) continue;
+    const tv = rec.odds && rec.odds.total && rec.odds.total.value != null ? String(rec.odds.total.value) : (rec.current && rec.current.target != null ? String(rec.current.target.value != null ? rec.current.target.value : rec.current.target) : null);
+    if (tv == null || /\+$/.test(tv)) continue;
+    const line = parseFloat(tv); if (!isFinite(line)) continue;
+    const k = aid + '|' + T.kind;
+    let g = grp.get(k); if (!g){ g = { aid, kind: T.kind, lines: new Map() }; grp.set(k, g); }
+    let L = g.lines.get(line); if (!L){ L = []; g.lines.set(line, L); }
+    L.push(price);
+  }
+  const out = new Map();
+  for (const [k, g] of grp){
+    const cands = [];
+    for (const [line, p] of g.lines) if (p.length >= 2) cands.push({ line, over: p[0], under: p[1] });
+    const m = v227MainLine(cands);
+    if (m != null) out.set(k, m);
+  }
+  return out;
+}
+const v227UniTyper = lg => name => { try{ const T = uniDkType(lg, name); return T && !T.yes && !T.mile && !T.period ? T : null; }catch(e){ return null; } };
+const v227BoardTyper = name => { const kind = typeof PROP_TYPE_MAP !== 'undefined' ? PROP_TYPE_MAP[name] : null; return kind ? { kind } : null; };
+
+/* ---------- registry: the main line chosen at the latest look, per event / player / stat ---------- */
+(function(){
+  try{
+    const s = JSON.parse(localStorage.getItem(V227_LS) || 'null'), lim = Date.now() - 5 * 86400000;
+    if (s && typeof s === 'object') for (const k in s){ const e = s[k]; if (Array.isArray(e) && e[1] > lim) V227.main.set(k, { pt: +e[0], at: +e[1] }); }
+  }catch(e){}
+})();
+function v227Save(){
+  try{
+    const ents = [...V227.main.entries()].sort((a, b) => b[1].at - a[1].at).slice(0, 6000), o = {};
+    for (const [k, e] of ents) o[k] = [e.pt, e.at];
+    localStorage.setItem(V227_LS, JSON.stringify(o));
+  }catch(e){}
+}
+let v227SaveT = 0;
+function v227Note(ev, aid, kind, pt){
+  V227.main.set(`${ev}|${aid}|${kind}`, { pt: +pt, at: Date.now() });
+  if (!v227SaveT) v227SaveT = setTimeout(() => { v227SaveT = 0; v227Save(); }, 4000);
+}
+
+/* ---------- 1) capture: only the main two-way line survives ---------- */
+if (typeof uniPairDk === 'function'){
+  const base = uniPairDk;
+  uniPairDk = function(recs, gm){
+    const rows = base.apply(this, arguments) || [];
+    let main; try{ main = v227MainFromRecs(recs, v227UniTyper(gm && gm.l)); }catch(e){ return rows.filter(x => x && !x.alt && !x.yes); }
+    const out = [];
+    for (const x of rows){
+      if (!x || x.alt || x.yes){ V227.st.capDrop++; continue; }
+      const m = main.get(x.pid + '|' + x.kind);
+      if (m == null || !v227Eq(m, x.line)){ V227.st.capDrop++; continue; }
+      out.push(x);
+    }
+    try{ if (gm) for (const [k, m] of main){ const i = k.indexOf('|'); v227Note(gm.ev, k.slice(0, i), k.slice(i + 1), m); } }catch(e){}
+    return out;
+  };
+}
+if (typeof pairEspnProps === 'function'){
+  const base = pairEspnProps;
+  pairEspnProps = function(recs, g){
+    const rows = base.apply(this, arguments) || [];
+    let main; try{ main = v227MainFromRecs(recs, v227BoardTyper); }catch(e){ return rows; }
+    return rows.filter(r => { const m = main.get(r.playerId + '|' + r.kind); const ok = m != null && v227Eq(m, r.line) && !r.alt && !r.yes; if (!ok) V227.st.boardDrop++; return ok; });
+  };
+}
+/* last choke point before a prop row exists */
+if (typeof uniUpsert === 'function'){
+  const base = uniUpsert;
+  uniUpsert = function(b, src, id, row){
+    if (b === 'props' && row && (row.alt || row.yes || !v227UniRegOk(row))){ V227.st.capDrop++; return false; }
+    return base.apply(this, arguments);
+  };
+}
+
+/* ---------- 2) read side: is this row on the main line? ---------- */
+function v227UniRegOk(o){
+  const e = V227.main.get(v227Key(o)); if (!e) return true;
+  const pt = v227Pt(o); return pt == null || v227Eq(pt, e.pt);
+}
+function v227GroupMain(m, usePts){
+  /* m: Map(pt -> {o,u,at}) -> main pt or null. Rungs captured in the newest look only (a line that has since moved is stale). */
+  let maxAt = 0; for (const e of m.values()) if (e.at > maxAt) maxAt = e.at;
+  const mk = (win) => { const c = []; for (const [pt, e] of m) if (e.o != null && e.u != null && (!win || !e.at || e.at >= maxAt - V227_WIN)) c.push({ line: pt, over: e.o, under: e.u }); return v227MainLine(c); };
+  const a = mk(true); return a != null ? a : mk(false);
+}
+/* group rows by (event, player, stat) -> {main, n}. Optional `px` override for the price accessor. */
+function v227BuildIdx(rowsIter){
+  const g = new Map();
+  for (const o of rowsIter){
+    if (!o || o.b !== 'props' || o.alt || o.yes || (o.s && o.s !== 'sb')) continue;
+    const pt = v227Pt(o); if (pt == null) continue;
+    const k = v227Key(o); let m = g.get(k); if (!m){ m = new Map(); g.set(k, m); }
+    let e = m.get(pt); if (!e){ e = { o: null, u: null, at: 0 }; m.set(pt, e); }
+    const sd = v227Side(o), px = v227Px(o);
+    if (sd && px != null){ if (sd === 'over') e.o = px; else e.u = px; }
+    const at = +o.at || 0; if (at > e.at) e.at = at;
+  }
+  const idx = new Map();
+  for (const [k, m] of g) idx.set(k, { main: m.size > 1 ? v227GroupMain(m) : [...m.keys()][0], n: m.size });
+  return idx;
+}
+function v227Idx(){
+  let sig = '', rows = null;
+  try{ if (typeof MLOG !== 'undefined' && MLOG.raw){ let n = 0; for (const m of MLOG.raw.values()) n += m.size; sig = MLOG.ver + ':' + n; } }catch(e){}
+  const now = Date.now();
+  if (V227.idx && (sig === V227.idxSig || now - V227.idxAt < 15000)) return V227.idx;
+  try{ V227.idx = v227BuildIdx((function*(){ if (typeof MLOG !== 'undefined' && MLOG.raw) for (const m of MLOG.raw.values()) for (const o of m.values()) yield o; })()); }catch(e){ V227.idx = new Map(); }
+  V227.idxSig = sig; V227.idxAt = now;
+  return V227.idx;
+}
+/* true when the prop row is on its main line (or nothing says otherwise). Capture-time registry wins, then the logged day. */
+function v227PropMainOk(o){
+  if (!o) return false;
+  if (o.alt || o.yes) return false;
+  const pt = v227Pt(o); if (pt == null) return true;
+  const e = V227.main.get(v227Key(o));
+  if (e) return v227Eq(pt, e.pt);
+  const x = v227Idx().get(v227Key(o));
+  if (!x) return true;
+  if (x.main == null) return x.n <= 1;
+  return v227Eq(pt, x.main);
+}
+/* any logged / compact / learner row: games (sportsbook ml / spread / total only) and props (main line only) */
+function v227RowOk(o){
+  if (!o) return false;
+  if (o.alt || o.yes) return false;
+  const src = o.s != null && o.s !== '' ? o.s : o.src;
+  if (o.b === 'games'){
+    if ((src && src !== 'sb') || o.legacyPm || o.bad === 'v210pm') return false;
+    if (o.mk && !V227_GAME_MK.has(o.mk)) return false;
+    return true;
+  }
+  if (o.b === 'props'){
+    if ((src && src !== 'sb') || o.legacyPm || o.bad === 'v210pm') return false;
+    return v227PropMainOk(o);
+  }
+  return true;
+}
+/* learner rows (no MLOG context for some): also fall back to the array itself when neither registry nor log knows the group */
+function v227FilterLearn(rows){
+  rows = rows || [];
+  let arr = null;
+  const arrMain = () => (arr || (arr = v227BuildIdx(rows.map(r => ({ b: 'props', ev: r.eventId, pid: r.playerId, k: r.kind, sd: r.side, pt: r.line, pr: r.price, at: 0 })))));
+  return rows.filter(r => {
+    if (!r || r.alt || r.yes) return false;
+    const pt = v227Pt(r); if (pt == null) return true;
+    const key = v227Key(r), reg = V227.main.get(key);
+    if (reg) return v227Eq(pt, reg.pt);
+    const x = v227Idx().get(key);
+    if (x) return x.main == null ? x.n <= 1 : v227Eq(pt, x.main);
+    const y = arrMain().get(key);
+    if (!y || y.n <= 1) return true;
+    return y.main != null && v227Eq(pt, y.main);
+  });
+}
+
+if (typeof v153BoardPick === 'function'){
+  const base = v153BoardPick;
+  v153BoardPick = function(o){ if (o && o.b && !v227RowOk(o)){ V227.st.rowDrop++; return false; } return base.apply(this, arguments); };
+}
+if (typeof v131Keep === 'function'){
+  const base = v131Keep;
+  v131Keep = function(c){ if (c && c.b && !v227RowOk(c)) return false; return base.apply(this, arguments); };
+}
+if (typeof v210CleanSbRow === 'function'){
+  const base = v210CleanSbRow;
+  v210CleanSbRow = function(id, o){ if (!base.apply(this, arguments)) return false; return !(o && o.b && !v227RowOk(o)); };
+}
+if (typeof mlogOnePerBet === 'function'){
+  const base = mlogOnePerBet;
+  mlogOnePerBet = function(rows){ return base.call(this, (rows || []).filter(o => !o || !o.b || v227RowOk(o))); };
+}
+if (typeof propLearnRows === 'function'){
+  const base = propLearnRows;
+  propLearnRows = function(){ return v227FilterLearn(base.apply(this, arguments)); };
+}
+if (typeof uniLoadLearn === 'function'){
+  const base = uniLoadLearn;
+  uniLoadLearn = async function(){
+    const rows = await base.apply(this, arguments);
+    const clean = v227FilterLearn(rows);
+    try{ if (typeof UNI_LEARN !== 'undefined' && UNI_LEARN && Array.isArray(UNI_LEARN.props)) UNI_LEARN.props = clean; }catch(e){}
+    return clean;
+  };
+}
+
+/* ---------- 3) log: nothing but main-line rows is queued or uploaded ---------- */
+if (typeof mlogCompact === 'function'){
+  const base = mlogCompact;
+  mlogCompact = function(r){
+    if (r && r.b === 'props' && (r.alt || r.yes)) return null;
+    const out = base.apply(this, arguments);
+    if (!out) return out;
+    if (out[1] && out[1].b === 'props' && !v227UniRegOk(out[1])){ V227.st.queueDrop++; return null; }
+    return out;
+  };
+}
+if (typeof uniSumAdd === 'function'){
+  const base = uniSumAdd;
+  uniSumAdd = function(r){ if (r && r.b === 'props' && (r.alt || r.yes || !v227UniRegOk(r))) return; return base.apply(this, arguments); };
+}
+
+/* ---------- 4) shadow props forward test ---------- */
+function v227PsRowOk(r){
+  if (!r || r.alt || r.yes) return false;
+  if (!v227UniRegOk(r)) return false;
+  const x = v227Idx().get(v227Key(r)); const pt = v227Pt(r);
+  if (x && pt != null) return x.main == null ? x.n <= 1 : v227Eq(pt, x.main);
+  return true;
+}
+function v227PsClean(L){
+  let n = 0;
+  if (L && L.r) for (const k of Object.keys(L.r)) if (!v227PsRowOk(L.r[k])){ delete L.r[k]; n++; }
+  V227.st.shadowDrop += n; return n;
+}
+if (typeof v207PsLock === 'function'){
+  const base = v207PsLock;
+  v207PsLock = function(){ const out = base.apply(this, arguments); try{ if (typeof v207PsLoad === 'function' && v227PsClean(v207PsLoad()) && typeof v207PsSave === 'function') v207PsSave(); }catch(e){} return out; };
+}
+if (typeof v207PsMerge === 'function'){
+  const base = v207PsMerge;
+  v207PsMerge = function(o){
+    if (o && o.r){ const r = {}; for (const k in o.r) if (v227PsRowOk(o.r[k])) r[k] = o.r[k]; o = Object.assign({}, o, { r }); }
+    return base.call(this, o);
+  };
+}
+if (typeof v207PsStats === 'function'){
+  const base = v207PsStats;
+  v207PsStats = function(L){
+    L = L || (typeof v207PsLoad === 'function' ? v207PsLoad() : null);
+    try{ v227PsClean(L); }catch(e){}
+    return base.call(this, L);
+  };
+}
+
+/* ---------- 5) sweep: open rows and the upload queue already holding alt / yes / non-main props ---------- */
+function v227PurgeUni(){
+  if (typeof UNI === 'undefined') return 0;
+  const ids = [], grp = new Map();
+  for (const r of UNI.values()){
+    if (!r || r.b !== 'props') continue;
+    if (r.alt || r.yes || !v227UniRegOk(r)){ ids.push(r.i); continue; }
+    if (r.src !== 'sb' || r.y != null) continue;
+    const k = v227Key(r); let a = grp.get(k); if (!a){ a = []; grp.set(k, a); } a.push(r);
+  }
+  for (const [k, rows] of grp){
+    if (V227.main.has(k)) continue;
+    const pts = new Set(rows.map(r => v227Pt(r))); if (pts.size < 2) continue;
+    const m = v227BuildIdx(rows.map(r => ({ b: 'props', s: 'sb', ev: r.ev, pid: r.pid, pn: r.pn, k: r.kind, sd: r.side, pt: r.pt, pr: r.price, lpr: r.lk && r.lk.price, at: r.at }))).get(k);
+    if (!m || m.main == null) continue;
+    for (const r of rows) if (!v227Eq(v227Pt(r), m.main)) ids.push(r.i);
+  }
+  for (const id of ids){ UNI.delete(id); try{ UNI_DIRTY.delete(id); }catch(e){} }
+  if (ids.length){ V227.st.purged += ids.length; try{ if (UNI_ST && UNI_ST.idb !== false && typeof storeWrite === 'function') storeWrite('uni', [], ids).catch(() => {}); }catch(e){} }
+  return ids.length;
+}
+function v227Sweep(){
+  let n = 0;
+  try{ n += v227PurgeUni(); }catch(e){}
+  try{ if (typeof MLOG !== 'undefined' && MLOG.queue) for (const [id, o] of [...MLOG.queue]) if (!v227RowOk(o)){ MLOG.queue.delete(id); V227.st.queueDrop++; n++; } }catch(e){}
+  try{ if (typeof v207PsLoad === 'function'){ const c = v227PsClean(v207PsLoad()); if (c && typeof v207PsSave === 'function') v207PsSave(); n += c; } }catch(e){}
+  return n;
+}
+if (typeof uniGrade === 'function'){
+  const base = uniGrade;
+  uniGrade = async function(){ try{ v227PurgeUni(); }catch(e){} return base.apply(this, arguments); };
+}
+setTimeout(v227Sweep, 20000);
+setInterval(v227Sweep, 5 * 60000);
 </script>
 </body>
 </html>
